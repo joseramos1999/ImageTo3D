@@ -12,7 +12,7 @@ import { MATERIALS, BEVEL_MATERIALS, createMaterials, disposeMaterials, material
 import { ANIMATIONS, getAnimation, poseAt, fitLoop, resetPose, stillTime, fx, intensity, migrateAnimationSettings } from './animations.js';
 import { renderSequencePanel, sequenceParts, sequenceTimeline } from './sequence-ui.js';
 import { initUpdates } from './update-ui.js';
-import { PRESETS, matchesPreset } from './presets.js';
+import { PRESETS, PRESET_CATEGORIES, matchesPreset } from './presets.js';
 import { Stage, LIGHTING, FLOORS, CAMERA_MOVES, BACKGROUNDS } from './stage.js';
 import { ENVIRONMENTS } from './environments.js';
 import { exportVideo, exportPngSequence, exportAvi, exportMov, exportPNG, exportGLB, exportSTL, download, checkVideoSupport, estimateBytes, animationFileName } from './exporter.js';
@@ -1687,6 +1687,16 @@ let thumbsJob = 0;
 let myLooks = [];   // { id, name, createdAt, set }
 const lookItems = () => myLooks.map(l => ({ id: 'look:' + l.id, label: l.name, set: lookSettings(l.set), look: l }));
 const presetItems = () => [...lookItems(), ...PRESETS];
+// The style filter above the cards: '' (all), 'mine' (the user's looks) or a preset style.
+const PRESET_CAT_KEY = 'imageto3d.presetCat';
+let presetCat = (() => { try { return localStorage.getItem(PRESET_CAT_KEY) || ''; } catch { return ''; } })();
+const setPresetCat = id => { presetCat = id; try { localStorage.setItem(PRESET_CAT_KEY, id); } catch { /* ignore */ } };
+/** The filter in effect: «Mis looks» with none left, or a style that no longer exists, show all. */
+const activePresetCat = () => (presetCat === 'mine' ? (myLooks.length ? 'mine' : '') : PRESET_CATEGORIES.some(c => c.id === presetCat) ? presetCat : '');
+const shownPresets = () => {
+  const cat = activePresetCat();
+  return cat === 'mine' ? lookItems() : cat ? PRESETS.filter(p => p.cat === cat) : presetItems();
+};
 const untuned = () => !Object.keys(state.tune || {}).length && !Object.keys(state.intensity || {}).length;
 const itemMatches = item => (item.look ? matchesLook(item.look.set, state) : matchesPreset(item, state) && untuned());
 
@@ -1699,6 +1709,7 @@ async function saveLook(name) {
   const look = { id: crypto.randomUUID(), name: name.slice(0, NAME_MAX), createdAt: Date.now(), set: lookFromState(state) };
   try { await store.putLook(look); } catch { toast('No se pudo guardar el look.', 'error'); return; }
   myLooks.push(look);
+  setPresetCat('');
   renderPresets();
   toast(`Look «${look.name}» guardado: está el primero en Predeterminadas.`);
 }
@@ -1728,6 +1739,7 @@ async function importLook(file) {
     const look = { id: crypto.randomUUID(), name, createdAt: Date.now(), set };
     await store.putLook(look);
     myLooks.push(look);
+    setPresetCat('');
     state.animTab = 'preset';
     segSyncs.forEach(fn => fn());
     renderAnimationList();
@@ -1783,7 +1795,33 @@ function renderPresets() {
   tools.append(add, imp);
   el.appendChild(tools);
 
-  for (const p of presetItems()) {
+  // Style filter: all, the user's looks (when there are any), then each style.
+  const filter = document.createElement('div');
+  filter.className = 'preset-filter';
+  filter.setAttribute('role', 'group');
+  filter.setAttribute('aria-label', 'Estilo');
+  const shown = shownPresets(), active = activePresetCat();
+  for (const [id, label, count] of [
+    ['', 'Todas', presetItems().length],
+    ...(myLooks.length ? [['mine', '★ Mis looks', myLooks.length]] : []),
+    ...PRESET_CATEGORIES.map(c => [c.id, c.label, PRESETS.filter(p => p.cat === c.id).length]),
+  ]) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    const on = id === active;
+    chip.className = 'chip' + (on ? ' on' : '');
+    chip.setAttribute('aria-pressed', String(on));
+    chip.append(label);
+    const pc = document.createElement('span');
+    pc.className = 'pc';
+    pc.textContent = count;
+    chip.append(pc);
+    chip.onclick = () => { setPresetCat(id); renderPresets(); };
+    filter.append(chip);
+  }
+  el.appendChild(filter);
+
+  for (const p of shown) {
     const wrap = document.createElement('div');
     wrap.className = 'preset-wrap';
     const card = document.createElement('button');
@@ -1831,7 +1869,7 @@ function renderPresets() {
     }
     el.appendChild(wrap);
   }
-  if (presetItems().some(p => !thumbs.has(p.id))) renderThumbs();
+  if (shown.some(p => !thumbs.has(p.id))) renderThumbs();
 }
 
 function applyPreset(p) {
@@ -1857,7 +1895,11 @@ function openBatch() {
   if (exporting) return;
   const sel = $('#bt-apply'), keep = sel.value;
   sel.replaceChildren(new Option('Los ajustes actuales', 'current'));
-  for (const [label, items, prefix] of [['Mis looks', lookItems(), ''], ['Predeterminados', PRESETS, 'preset:'], ['Plantillas', TEMPLATES, 'template:']]) {
+  for (const [label, items, prefix] of [
+    ['Mis looks', lookItems(), ''],
+    ...PRESET_CATEGORIES.map(c => [`Predeterminados · ${c.label}`, PRESETS.filter(p => p.cat === c.id), 'preset:']),
+    ['Plantillas', TEMPLATES, 'template:'],
+  ]) {
     if (!items.length) continue;
     const g = document.createElement('optgroup');
     g.label = label;
@@ -2156,7 +2198,7 @@ function invalidateThumbs() {
  */
 async function renderThumbs() {
   const job = ++thumbsJob;
-  for (const p of presetItems()) {
+  for (const p of shownPresets()) {
     await new Promise(r => setTimeout(r, 0));
     if (job !== thumbsJob || !logo) return;
     if (thumbs.has(p.id) || exporting) continue;
