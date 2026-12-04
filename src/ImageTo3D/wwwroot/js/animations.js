@@ -8,7 +8,8 @@
 // Optional flags: `pieces` animates each piece separately; `tall` means the logo sweeps
 // below its resting height (the floor drops to make room); `round` means it spins in its
 // own plane, so the camera must frame the circle it sweeps, not its rectangle; `still` is
-// the loop phase shown in preset thumbnails.
+// the loop phase shown in preset thumbnails; `exact` means «Intensidad» leaves it alone (its
+// pose only works exactly as it is).
 
 import { Quaternion } from 'three';
 
@@ -68,15 +69,20 @@ export const ANIMATIONS = [
   // ── Loops ──
   { id: 'rotate-y', label: 'Giro Y', kind: 'loop', period: 4,
     apply: ({ m, p }) => { m.rotation.y = TAU * p; } },
-  { id: 'rotate-y-front', label: 'Giro frontal', kind: 'loop', period: 4,
-    // Spins about Y like «Giro Y» but never shows the mirrored back: on reaching edge-on
-    // (90°) it carries on from -90°, so the front comes round again. Near edge-on the depth
-    // thins to a sliver, which hides the swap between the two side views.
+  { id: 'rotate-y-front', label: 'Giro frontal', kind: 'loop', period: 4, exact: true,
+    // A whole turn about Y like «Giro Y», but the logo never reads backwards: while the camera
+    // sees its back it is mirrored left to right, so from behind it reads the right way round.
+    // The mirror takes the logo's width through zero just as it is edge-on to the camera: it
+    // narrows a little faster than the turn alone would make it, and at the swap it is one
+    // sliver seen side-on, the same on both sides. The turn never jumps and the depth stays
+    // whole, so nothing gives the swap away — not the sides' colour, the bevel or the shadow.
+    // Measured from the camera (fx.view), so it also holds with a camera move or a view turned
+    // by hand. From behind it shows its back face: a relief only on the front isn't there.
     apply: ({ m, p }) => {
-      const th = ((TAU * p + Math.PI / 2) % Math.PI + Math.PI) % Math.PI - Math.PI / 2;
-      const k = Math.min(1, Math.abs(Math.cos(th)) / 0.3);
+      const th = TAU * p, c = Math.cos(th - (fx.view() || 0));
+      const k = Math.min(1, Math.abs(c) / 0.18);
       m.rotation.y = th;
-      m.scale.z = 0.15 + 0.85 * k * k * (3 - 2 * k);
+      m.scale.x = (c < 0 ? -1 : 1) * (0.02 + 0.98 * k * k * (3 - 2 * k));
     } },
   { id: 'rotate-x', label: 'Giro X', kind: 'loop', period: 4, tall: true,
     apply: ({ m, p }) => { m.rotation.x = TAU * p; } },
@@ -961,6 +967,9 @@ export const fx = {
   // effects.js (installed by the app): see that module for what each does.
   deform: () => {}, dissolve: () => {}, outline: () => {}, portal: () => {}, shine: () => {},
   opacity: () => {}, glow: () => {}, camera: () => {}, light: () => {},
+  /** Where the camera looks from at the instant being posed: its yaw around the logo in radians
+   *  (0 = straight in front, positive toward +x), camera move included. Set by the app. */
+  view: () => 0,
   /** How much of an effect a loop shows: 1, except where a sequence eases into / out of it. */
   weight: 1,
 };
@@ -1000,7 +1009,7 @@ export const intensity = { of: () => 1 };
  * `once` = true plays intros once and holds (export); false loops them (preview).
  */
 export function poseAt(anim, t, motion, pieces, once) {
-  const k = anim.id === 'none' ? 1 : intensity.of(anim.id);
+  const k = anim.id === 'none' || anim.exact ? 1 : intensity.of(anim.id);
   const keepRotation = k !== 1 && spins(anim, motion, pieces);   // poses the logo itself: first
   resetPose(motion, pieces);
   const size = pieces[0]?.parent?.userData.size || { x: 4, y: 2, z: 0.4 };
@@ -1039,7 +1048,7 @@ function scalePose(k, keepRotation, motion, pieces) {
 
 /**
  * Whether an animation turns the logo (or a piece) more than 100° at some point, or jumps in its
- * turn from one instant to the next (Giro frontal swaps sides): its turns are exact on purpose
+ * turn from one instant to the next: its turns are exact on purpose
  * (the loop closes, the logo faces front), so the intensity leaves them alone. Found by posing it
  * with the effects muted, once per animation and logo (pieces differ: an explosion with many of
  * them turns some further), so the same project always exports the same.

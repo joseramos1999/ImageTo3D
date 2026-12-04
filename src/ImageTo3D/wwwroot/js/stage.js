@@ -809,6 +809,22 @@ export class Stage {
     this.blur = null;
   }
 
+  /**
+   * Where the camera looks at the logo from at instant `cycle`, the camera move included (tried
+   * and undone, like a rendered frame does): its yaw around the logo in radians, 0 = straight in
+   * front, positive toward +x. Straight above or below it has none, and says 0. (animations.js
+   * fx.view: «Giro frontal» turns its front to the camera with it.)
+   */
+  viewYaw(cycle) {
+    const cam = this.camera, pos = cam.position.clone(), quat = cam.quaternion.clone(), fov = cam.fov;
+    if (this.cameraMove !== 'none') this.applyCameraMove(cycle);
+    const d = cam.position.clone().sub(this.root.getWorldPosition(new THREE.Vector3()));   // the logo's pivot
+    cam.position.copy(pos);
+    cam.quaternion.copy(quat);
+    if (cam.fov !== fov) { cam.fov = fov; cam.updateProjectionMatrix(); }
+    return Math.hypot(d.x, d.z) < 1e-6 ? 0 : Math.atan2(d.x, d.z);
+  }
+
   /** Keyframed camera (keys.js): closer / farther, around and up or down, on top of the rest. */
   applyCameraKeys({ zoom = 1, orbit = 0, height = 0 }) {
     const cam = this.camera, target = this.controls.target;

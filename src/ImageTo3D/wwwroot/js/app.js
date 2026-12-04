@@ -417,7 +417,10 @@ function glbAnimation() {
   const [w, h] = exportDims();
   return {
     seconds, fps: 30, aspect: w / h,
-    pose: (t, motion, pieces) => (tl ? tl.pose(t, motion, pieces) : poseAt(anim, t * fit.speed, motion, pieces, true)),
+    pose: (t, motion, pieces) => {
+      aimView(t / seconds);
+      return tl ? tl.pose(t, motion, pieces) : poseAt(anim, t * fit.speed, motion, pieces, true);
+    },
     // The user's framing plus the camera move and any keyframed camera at that instant (the
     // pose just set it), read and undone like a rendered frame does.
     camera: state.glbCamera ? t => {
@@ -673,11 +676,17 @@ function tick(now) {
   syncPlaybar();
 }
 
+/** The camera's yaw at the instant about to be posed (fx.view): «Giro frontal» turns its front
+ *  to it. Set before every pose from the clip instant (0..1) that frame will render at. */
+let viewYaw = 0;
+const aimView = cycle => { viewYaw = stage.viewYaw(cycle); };
+
 /** Poses the logo at instant `t` of the clip (the playhead) exactly as the export does, and
  *  returns the camera / particle phase for that instant. */
 function posePreview(t = play.t) {
   const tl = currentTimeline(), clip = clipSeconds();
   const u = ((t % clip) + clip) % clip;
+  aimView(u / clip);
   if (tl) tl.pose(u, stage.motion, logo.children);
   else {
     const anim = getAnimation(state.anim);
@@ -912,7 +921,10 @@ async function runExport(out = null) {
       const job = {
         canvas, renderer: stage.renderer, kind: fmt, codec: state.aviCodec, alpha: stage.transparent, width: w, height: h, fps, seconds, sink,
         renderFrame: (i, t) => {
-          const poseTo = tt => (tl ? tl.pose(tt, stage.motion, logo.children) : poseAt(anim, tt * fit.speed, stage.motion, logo.children, true));
+          const poseTo = tt => {
+            aimView(tt / seconds);
+            return tl ? tl.pose(tt, stage.motion, logo.children) : poseAt(anim, tt * fit.speed, stage.motion, logo.children, true);
+          };
           if (!blur) { poseTo(t); stage.render(t / seconds); return; }
           // Motion blur: the shutter stays open blur.angle° of the frame, centred on its instant.
           const times = Array.from({ length: blur.n }, (_, k) => edge(t + ((k + 0.5) / blur.n - 0.5) * blur.angle / 360 / fps));
@@ -1660,8 +1672,9 @@ function syncDurationUI() {
   $('.slider[data-key="seconds"]').hidden = isSequence();
 }
 
-/** A representative pose for stills and thumbnails. */
+/** A representative pose for stills and thumbnails (rendered at instant 0.1 of the clip). */
 function poseStill() {
+  aimView(0.1);
   if (state.mode === 'keys') { const tl = currentTimeline(); return tl.pose(tl.clip * 0.5, stage.motion, logo.children); }
   if (isSequence()) {
     const p = sequenceParts(state), a = p.loop || p.intro || p.outro;
@@ -2404,6 +2417,7 @@ function init() {
   fx.glow = value => stage.fx.glow(value);
   fx.camera = value => stage.fx.camera(value);
   fx.light = value => stage.fx.light(value);
+  fx.view = () => viewYaw;
   const commitMask = op => { requestRetrace(op); markDirty(); };
   maskEditor = initMaskEditor({ getSource: () => source, commit: commitMask });
   reliefUI = initRelief({
