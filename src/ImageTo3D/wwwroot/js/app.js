@@ -71,6 +71,9 @@ const save = () => {
 // ───────── engine ─────────
 const canvas = $('#canvas');
 const stage = new Stage(canvas);
+/** The stage the animations' effect hooks (animations.js fx) act on: the live one, except while
+ *  a preset thumbnail is posed on the thumbnails' own stage. */
+let fxStage = stage;
 let source = null;     // { name, blob, thumbUrl, mask, meta, key, colorTex, outlines, shapeSet, before, after, vector, vectorNote }
 let logo = null;       // THREE.Group of piece meshes
 let materials = [];
@@ -511,21 +514,27 @@ function renderStillInto(target) {
 
 /** Pushes every scene setting in `state` to the engine (used by presets and on start-up). */
 function applySceneToEngine() {
-  stage.setLighting(state.lighting, state.lightGain);
-  stage.setEnvironment(state.env, state.color);
-  stage.envSpin = !!state.envSpin;
-  stage.setBackground((BACKGROUNDS.find(b => b.id === state.bg) || BACKGROUNDS[0]).spec);
+  applySceneTo(stage);
   syncTransparency();
-  stage.setFloor(state.floor);
-  stage.setBloom(state.bloom, state.bloomTh, state.bloomRadius);
-  stage.bloomInAlpha = state.bloomAlpha !== false;
-  stage.setLightAngle(state.lightAz, state.lightEl);
-  stage.setShine(state.shine, state.shineGain);
-  stage.setParticles(state.particles, state.density);
-  stage.cameraMove = state.camMove;
-  stage.cameraAmount = state.camAmount;
-  updateFloorForAnim();
   applyMaterials();
+}
+
+/** The scene settings of `state` (light, reflections, background, floor, bloom…) on a stage:
+ *  the live one, or the thumbnails' own. */
+function applySceneTo(st) {
+  st.setLighting(state.lighting, state.lightGain);
+  st.setEnvironment(state.env, state.color);
+  st.envSpin = !!state.envSpin;
+  st.setBackground((BACKGROUNDS.find(b => b.id === state.bg) || BACKGROUNDS[0]).spec);
+  st.setFloor(state.floor);
+  st.setBloom(state.bloom, state.bloomTh, state.bloomRadius);
+  st.bloomInAlpha = state.bloomAlpha !== false;
+  st.setLightAngle(state.lightAz, state.lightEl);
+  st.setShine(state.shine, state.shineGain);
+  st.setParticles(state.particles, state.density);
+  st.cameraMove = state.camMove;
+  st.cameraAmount = state.camAmount;
+  updateFloorForAnim(st);
 }
 
 /** The checkerboard behind the viewport and the export notes follow the "Transparente" background. */
@@ -546,6 +555,13 @@ function syncBrandEnvironment() {
 function applyMaterials() {
   if (!logo) return;
   const old = materials;
+  materials = dressLogo(logo.children, stage);
+  if (old.length) disposeMaterials(old);
+}
+
+/** Gives each piece its material for the current `state` (decorated for stage `st`) and returns
+ *  every material made, so the caller can dispose them when they are replaced. */
+function dressLogo(pieces, st) {
   const opts = { logoMap: source?.colorTex, color: state.color, sideMode: state.sideMode, sideColor: state.sideColor, bevelMat: state.bevelMat, bevelColor: state.bevelColor };
   const base = createMaterials(state.material, { ...opts, tune: tuneOf(state.material) });
   // With layers, each piece is one colour. A layer with its own material takes that colour as
@@ -576,10 +592,10 @@ function applyMaterials() {
     sets.set(key, mats);
     return mats;
   };
-  logo.children.forEach(m => { m.material = forLayer(m.userData.layer ?? 0); });
-  materials = [...base, ...[...sets.values()].flat()];
-  new Set(materials).forEach(m => stage.decorateMaterial(m));
-  if (old.length) disposeMaterials(old);
+  pieces.forEach(m => { m.material = forLayer(m.userData.layer ?? 0); });
+  const made = [...new Set([...base, ...[...sets.values()].flat()])];
+  made.forEach(m => st.decorateMaterial(m));
+  return made;
 }
 
 async function openFile(file) {
@@ -679,7 +695,7 @@ function tick(now) {
 /** The camera's yaw at the instant about to be posed (fx.view): «Giro frontal» turns its front
  *  to it. Set before every pose from the clip instant (0..1) that frame will render at. */
 let viewYaw = 0;
-const aimView = cycle => { viewYaw = stage.viewYaw(cycle); };
+const aimView = (cycle, st = stage) => { viewYaw = st.viewYaw(cycle); };
 
 /** Poses the logo at instant `t` of the clip (the playhead) exactly as the export does, and
  *  returns the camera / particle phase for that instant. */
@@ -1662,9 +1678,9 @@ function clipSeconds() {
 }
 
 /** The floor drops for animations that sweep below the logo. */
-function updateFloorForAnim() {
+function updateFloorForAnim(st = stage) {
   const p = isSequence() ? sequenceParts(state) : null;
-  stage.updateFloorHeight(!!(p ? (p.intro?.tall || p.loop?.tall || p.outro?.tall) : getAnimation(state.anim).tall));
+  st.updateFloorHeight(!!(p ? (p.intro?.tall || p.loop?.tall || p.outro?.tall) : getAnimation(state.anim).tall));
 }
 
 /** "Duración" is a setting for single animations; a sequence's length comes from its parts. */
@@ -1672,17 +1688,18 @@ function syncDurationUI() {
   $('.slider[data-key="seconds"]').hidden = isSequence();
 }
 
-/** A representative pose for stills and thumbnails (rendered at instant 0.1 of the clip). */
-function poseStill() {
-  aimView(0.1);
-  if (state.mode === 'keys') { const tl = currentTimeline(); return tl.pose(tl.clip * 0.5, stage.motion, logo.children); }
+/** A representative pose for stills and thumbnails (rendered at instant 0.1 of the clip), on
+ *  `st` (the live stage, or the thumbnails' own with its copy of the logo). */
+function poseStill(st = stage, pieces = logo.children) {
+  aimView(0.1, st);
+  if (state.mode === 'keys') { const tl = currentTimeline(); return tl.pose(tl.clip * 0.5, st.motion, pieces); }
   if (isSequence()) {
     const p = sequenceParts(state), a = p.loop || p.intro || p.outro;
-    if (!a) return resetPose(stage.motion, logo.children);
-    return poseAt(a, a.kind === 'outro' ? 0 : stillTime(a), stage.motion, logo.children, true);
+    if (!a) return resetPose(st.motion, pieces);
+    return poseAt(a, a.kind === 'outro' ? 0 : stillTime(a), st.motion, pieces, true);
   }
   const anim = getAnimation(state.anim);
-  poseAt(anim, stillTime(anim), stage.motion, logo.children, true);
+  poseAt(anim, stillTime(anim), st.motion, pieces, true);
 }
 
 function initAnimations() {
@@ -1691,8 +1708,7 @@ function initAnimations() {
 }
 
 // ───────── presets ("Predeterminadas") ─────────
-const thumbs = new Map();   // preset id → data URL rendered with the current logo
-let thumbsJob = 0;
+const thumbs = new Map();   // preset id → { url, gen }: its image with the user's logo (see «thumbnails»)
 
 // ───────── «Mis looks» (looks.js) ─────────
 // Saved in IndexedDB, listed before the built-in presets with thumbnails of the user's logo,
@@ -1736,7 +1752,7 @@ async function updateLook(look, patch) {
 async function deleteLook(look) {
   try { await store.removeLook(look.id); } catch { /* gone anyway from the list */ }
   myLooks = myLooks.filter(l => l !== look);
-  thumbs.delete('look:' + look.id);
+  forgetThumb('look:' + look.id);
   renderPresets();
   toast(`Look «${look.name}» borrado.`, 'info', { label: 'Deshacer', run: async () => { await store.putLook(look); myLooks.push(look); myLooks.sort((a, b) => a.createdAt - b.createdAt); renderPresets(); } });
 }
@@ -1833,6 +1849,17 @@ function renderPresets() {
     filter.append(chip);
   }
   el.appendChild(filter);
+  // While their thumbnails are made (in the background: the cards can be used meanwhile).
+  const progress = document.createElement('div');
+  progress.className = 'thumbs-progress';
+  progress.hidden = true;
+  const txt = document.createElement('span');
+  txt.className = 'txt';
+  const bar = document.createElement('span');
+  bar.className = 'bar';
+  bar.append(document.createElement('i'));
+  progress.append(txt, bar);
+  el.appendChild(progress);
 
   for (const p of shown) {
     const wrap = document.createElement('div');
@@ -1845,7 +1872,7 @@ function renderPresets() {
     card.setAttribute('aria-pressed', String(picked));
     const thumb = document.createElement('span');
     thumb.className = 'thumb';
-    if (thumbs.has(p.id)) { const img = document.createElement('img'); img.src = thumbs.get(p.id); img.alt = ''; thumb.append(img); }
+    fillThumb(thumb, thumbs.get(p.id), 'preset');
     const name = document.createElement('span');
     name.className = 'name';
     name.textContent = p.label;   // a look's name is the user's text: never parsed as HTML
@@ -1882,7 +1909,8 @@ function renderPresets() {
     }
     el.appendChild(wrap);
   }
-  if (shown.some(p => !thumbs.has(p.id))) renderThumbs();
+  updateThumbProgress();
+  kickThumbs();
 }
 
 function applyPreset(p) {
@@ -2090,7 +2118,7 @@ function stillInstant(choice, savedPlay) {
 }
 
 // ───────── templates ─────────
-const templateThumbs = new Map();
+const templateThumbs = new Map();   // template id → { url, gen }, like the presets' (thumbnails below)
 
 /** The template gallery: cards with the user's logo in each template's scene. */
 function openTemplates() {
@@ -2102,7 +2130,7 @@ function openTemplates() {
     card.dataset.id = t.id;
     const thumb = document.createElement('span');
     thumb.className = 'thumb';
-    if (templateThumbs.has(t.id)) { thumb.classList.add('ready'); thumb.style.backgroundImage = `url(${templateThumbs.get(t.id)})`; }
+    fillThumb(thumb, templateThumbs.get(t.id), 'template');
     const info = document.createElement('span');
     info.className = 'info';
     for (const [cls, text] of [['name', t.label], ['tag', t.tag], ['desc', t.desc]]) {
@@ -2117,34 +2145,7 @@ function openTemplates() {
   }));
   $('#templates').hidden = false;
   grid.querySelector('.template')?.focus();
-  renderTemplateThumbs();
-}
-
-/** Same approach as the presets' thumbnails: one per task, scene switched and switched back. */
-async function renderTemplateThumbs() {
-  for (const t of TEMPLATES) {
-    await new Promise(r => setTimeout(r, 0));
-    if ($('#templates').hidden || !logo || exporting) return;
-    if (templateThumbs.has(t.id)) continue;
-    const saved = { ...state };
-    const cam = stage.camera.position.clone(), target = stage.controls.target.clone();
-    Object.assign(state, { tune: {}, intensity: {} }, t.set);
-    applySceneToEngine();
-    const restore = stage.beginFixedSize(384, 216);
-    stage.frame();
-    // The logo at rest: a template's loop may be mid-flash or mid-flicker at its "still" instant.
-    resetPose(stage.motion, logo.children);
-    stage.render(0.1, { transparent: t.set.bg === 'transparent' });
-    templateThumbs.set(t.id, canvas.toDataURL(t.set.bg === 'transparent' ? 'image/png' : 'image/jpeg', 0.82));
-    restore();
-    Object.assign(state, saved);
-    applySceneToEngine();
-    stage.camera.position.copy(cam);
-    stage.controls.target.copy(target);
-    stage.controls.update();
-    const el = document.querySelector(`#tp-grid .template[data-id="${t.id}"] .thumb`);
-    if (el) { el.classList.add('ready'); el.style.backgroundImage = `url(${templateThumbs.get(t.id)})`; }
-  }
+  kickThumbs();   // the gallery's thumbnails go before the presets' (see nextThumb)
 }
 
 function applyTemplate(t) {
@@ -2198,45 +2199,224 @@ function syncSceneUI() {
   updateLoopNote();
 }
 
+// ───────── thumbnails (presets, «Mis looks», templates) ─────────
+// Drawn on a stage of their own: a second, small WebGL renderer with a copy of the logo (the
+// same geometry, its own materials), so the live view never switches scene, resizes or
+// recompiles for them. One at a time with a pause between them, the cards in sight first; the
+// shaders compile in the background (compileAsync) and each image is encoded off the main
+// thread (toBlob), so neither the preview nor the computer stalls while they are made. A new
+// logo leaves the old images in place, dimmed, until each is redrawn.
+const PRESET_THUMB = [320, 180], TEMPLATE_THUMB = [384, 216];
+let thumbsGen = 0;          // bumped by a new logo: every image made before is out of date
+let thumbsHold = 0;         // no new thumbnail before this time (dragging a slider rebuilds the logo many times)
+let thumbsRunning = false;
+let thumbStage = null, thumbLogo = null, thumbLogoOf = null;
+const thumbMats = new Map();   // 'preset:id' / 'template:id' → its materials on that stage, kept: they keep its shaders compiled
+const thumbFresh = (map, id) => map.get(id)?.gen === thumbsGen;
+const pause = ms => new Promise(r => setTimeout(r, ms));
+// Not requestAnimationFrame: it never fires while the window is hidden.
+const whenIdle = () => new Promise(r => (window.requestIdleCallback ? requestIdleCallback(() => r(), { timeout: 300 }) : setTimeout(r, 30)));
+
 function invalidateThumbs() {
-  thumbs.clear();
-  thumbsJob++;
-  if (state.animTab === 'preset') renderPresets();
+  thumbsGen++;
+  thumbsHold = performance.now() + 400;
+  document.querySelectorAll('#animations .preset .thumb, #tp-grid .template .thumb').forEach(el => el.classList.add('stale'));
+  updateThumbProgress();
+  kickThumbs();
 }
 
-/**
- * Renders each preset with the user's own logo. One preset per task: the scene is
- * switched, drawn small, read back and switched back within the same task, so the
- * live viewport never shows the intermediate state.
- */
-async function renderThumbs() {
-  const job = ++thumbsJob;
-  for (const p of shownPresets()) {
-    await new Promise(r => setTimeout(r, 0));
-    if (job !== thumbsJob || !logo) return;
-    if (thumbs.has(p.id) || exporting) continue;
+/** Keeps an image: an object URL (the one it replaces is released) and the logo it shows. */
+function storeThumb(map, id, url) {
+  const old = map.get(id);
+  if (old?.url) URL.revokeObjectURL(old.url);
+  map.set(id, { url, gen: thumbsGen });
+}
 
-    const saved = { ...state };
-    const cam = stage.camera.position.clone(), target = stage.controls.target.clone();
-    Object.assign(state, { tune: {}, intensity: {} }, p.set);
-    applySceneToEngine();
-    const restore = stage.beginFixedSize(320, 180);
-    stage.frame();
-    poseStill();
-    stage.render(0.1);
-    thumbs.set(p.id, canvas.toDataURL('image/jpeg', 0.82));
-    restore();
+/** A preset gone (a deleted look): its image and its materials on the thumbnails' stage. */
+function forgetThumb(id) {
+  storeThumb(thumbs, id, '');
+  thumbs.delete(id);
+  const mats = thumbMats.get('preset:' + id);
+  if (mats) { disposeMaterials(mats); thumbMats.delete('preset:' + id); }
+}
 
-    Object.assign(state, saved);
-    applySceneToEngine();
-    stage.camera.position.copy(cam);
-    stage.controls.target.copy(target);
-    stage.controls.update();
-    stage.render(posePreview());
+const thumbSlot = (kind, id) => document.querySelector(kind === 'template'
+  ? `#tp-grid .template[data-id="${id}"] .thumb` : `#animations .preset[data-id="${id}"] .thumb`);
 
-    const img = document.querySelector(`#animations .preset[data-id="${p.id}"] .thumb`);
-    if (img) img.innerHTML = `<img src="${thumbs.get(p.id)}" alt="">`;
+/** Puts a kept image in its card's slot (dimmed while it shows an older logo). */
+function fillThumb(el, t, kind) {
+  if (!el || !t?.url) return;
+  if (kind === 'template') {
+    el.classList.add('ready');
+    el.style.backgroundImage = `url(${t.url})`;
+  } else {
+    let img = el.querySelector('img');
+    if (!img) { img = document.createElement('img'); img.alt = ''; el.append(img); }
+    img.src = t.url;
   }
+  el.classList.toggle('stale', t.gen !== thumbsGen);
+}
+
+/** The line under the style filter while the shown presets' thumbnails are being made. */
+function updateThumbProgress() {
+  const box = document.querySelector('#animations .thumbs-progress');
+  if (!box) return;
+  const shown = shownPresets(), done = shown.filter(p => thumbFresh(thumbs, p.id)).length;
+  box.hidden = !logo || done >= shown.length;
+  if (box.hidden) return;
+  box.querySelector('.txt').textContent = `${exporting ? 'Miniaturas en pausa mientras se exporta' : 'Preparando miniaturas'} · ${done} de ${shown.length}`;
+  box.querySelector('.bar i').style.width = `${(100 * done / shown.length).toFixed(1)}%`;
+}
+
+/** The scrolling box around an element (the side panel), for what is in sight. */
+function scrollBoxOf(el) {
+  for (let n = el?.parentElement; n; n = n.parentElement) {
+    const o = getComputedStyle(n).overflowY;
+    if (o === 'auto' || o === 'scroll') return n;
+  }
+  return null;
+}
+
+/** The next thumbnail to make: the open template gallery's, then the shown presets', those in sight first. */
+function nextThumb() {
+  if (!logo) return null;
+  if (!$('#templates').hidden) {
+    const t = TEMPLATES.find(t => !thumbFresh(templateThumbs, t.id));
+    if (t) return { kind: 'template', item: t };
+  }
+  if (state.animTab !== 'preset') return null;
+  const missing = shownPresets().filter(p => !thumbFresh(thumbs, p.id));
+  if (!missing.length) return null;
+  const cards = document.querySelectorAll('#animations .preset');
+  const view = scrollBoxOf(cards[0])?.getBoundingClientRect() ?? { top: 0, bottom: innerHeight };
+  const inSight = new Set();
+  cards.forEach(card => {
+    const r = card.getBoundingClientRect();
+    if (r.height && r.bottom > Math.max(0, view.top) && r.top < Math.min(innerHeight, view.bottom)) inSight.add(card.dataset.id);
+  });
+  return { kind: 'preset', item: missing.find(p => inSight.has(p.id)) || missing[0] };
+}
+
+/** Starts making the missing thumbnails, if it isn't already: one at a time, paused during exports. */
+async function kickThumbs() {
+  if (thumbsRunning) return;
+  thumbsRunning = true;
+  try {
+    for (let job; (job = nextThumb());) {
+      const wait = Math.max(thumbsHold - performance.now(), exporting ? 500 : 0);
+      if (wait > 0) { updateThumbProgress(); await pause(wait); continue; }
+      try {
+        await makeThumb(job);
+      } catch (e) {
+        console.error(e);
+        if (!thumbStage) break;   // no WebGL for a second renderer: the cards stay without images
+        // Not tried again for this logo: an empty image counts as made.
+        storeThumb(job.kind === 'template' ? templateThumbs : thumbs, job.item.id, '');
+      }
+      updateThumbProgress();
+      await pause(12);
+      await whenIdle();
+    }
+  } finally {
+    thumbsRunning = false;
+    updateThumbProgress();
+  }
+}
+
+/** Resolves when the GPU has run everything sent to `gl` so far, without blocking meanwhile
+ *  (a fence, looked at between tasks: its state only changes then). */
+async function gpuFinished(gl) {
+  const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+  if (!sync) return;
+  gl.flush();
+  for (let i = 0; i < 250 && gl.getSyncParameter(sync, gl.SYNC_STATUS) !== gl.SIGNALED; i++) await pause(4);
+  gl.deleteSync(sync);
+}
+
+/** A copy of the logo for the thumbnails' stage: the same geometry and per-piece facts (shared,
+ *  read-only); its materials are its own once dressed. Object3D.clone would copy userData as
+ *  JSON, slow for the outlines and wrong for their Float32Arrays. */
+function copyLogo(src) {
+  const group = new THREE.Group();
+  group.userData = src.userData;
+  for (const m of src.children) {
+    const c = new THREE.Mesh(m.geometry, m.material);
+    c.position.copy(m.position);
+    c.quaternion.copy(m.quaternion);
+    c.scale.copy(m.scale);
+    c.castShadow = m.castShadow;
+    c.receiveShadow = m.receiveShadow;
+    c.renderOrder = m.renderOrder;
+    c.userData = m.userData;
+    group.add(c);
+  }
+  return group;
+}
+
+/** The thumbnails' stage at that size, holding a copy of the current logo. */
+function thumbStageFor(w, h) {
+  if (!thumbStage) {
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    thumbStage = new Stage(c, { thumbnail: true });
+  }
+  if (thumbStage.viewW !== w || thumbStage.viewH !== h) thumbStage.setSize(w, h);
+  if (thumbLogoOf !== logo) {
+    thumbLogoOf = logo;
+    thumbLogo = copyLogo(logo);
+    thumbStage.setLogo(thumbLogo);
+  }
+  return thumbStage;
+}
+
+/** One preset's (or template's) thumbnail with the user's logo, on the thumbnails' stage. */
+async function makeThumb({ kind, item }) {
+  const gen = thumbsGen, template = kind === 'template';
+  const ts = thumbStageFor(...(template ? TEMPLATE_THUMB : PRESET_THUMB));
+  // The item's scene, materials and still pose go onto that stage with its settings in
+  // `state`, which gets the user's back before anything else can run.
+  const saved = { ...state };
+  let mats;
+  try {
+    Object.assign(state, { tune: {}, intensity: {} }, item.set);
+    applySceneTo(ts);
+    ts.setUserScale(stage.root.scale.x);
+    mats = dressLogo(thumbLogo.children, ts);
+    ts.frame();
+    fxStage = ts;
+    // A template shows the logo at rest: its loop may be mid-flash or mid-flicker at the still instant.
+    if (template) resetPose(ts.motion, thumbLogo.children);
+    else poseStill(ts, thumbLogo.children);
+  } finally {
+    fxStage = stage;
+    Object.assign(state, saved);
+  }
+  // Compiled for where the scene is drawn, the composer's buffer: a shader for the screen would
+  // be another variant (tone mapping and colour space go in the output pass) and of no use.
+  const r = ts.renderer, target = r.getRenderTarget();
+  let compiled;
+  try {
+    r.setRenderTarget(ts.composer.readBuffer);
+    compiled = r.compileAsync(ts.scene, ts.camera);
+  } finally {
+    r.setRenderTarget(target);
+  }
+  try { await compiled; } catch { /* compiled when drawn instead */ }
+  // This item's previous materials go only now: the new ones hold the same shaders.
+  const key = kind + ':' + item.id, old = thumbMats.get(key);
+  thumbMats.set(key, mats);
+  if (old) disposeMaterials(old);
+  if (gen !== thumbsGen) return;
+  ts.render(0.1);
+  // Read only once the GPU has drawn it: reading at once would wait for it right here.
+  await gpuFinished(r.getContext());
+  if (gen !== thumbsGen) return;
+  const blob = await new Promise(res => ts.canvas.toBlob(res, ts.transparent ? 'image/png' : 'image/jpeg', 0.82));
+  if (gen !== thumbsGen || !blob) return;
+  const map = template ? templateThumbs : thumbs;
+  storeThumb(map, item.id, URL.createObjectURL(blob));
+  fillThumb(thumbSlot(kind, item.id), map.get(item.id), kind);
 }
 
 // Light direction pad: horizontal = azimuth (−180°…180°), vertical = elevation (−40°…70°).
@@ -2407,16 +2587,16 @@ function initDragDrop() {
 function init() {
   localizeKeys();
   initSliders();
-  fx.clip = (axis, value, keepAbove) => stage.setLogoClip(axis, value, keepAbove);
-  fx.deform = (type, amount, phase) => stage.fx.deform(type, amount, phase);
-  fx.dissolve = (amount, style) => stage.fx.dissolve(amount, style);
-  fx.outline = (progress, opacity) => stage.fx.outline(progress, opacity);
-  fx.portal = progress => stage.fx.portal(progress);
-  fx.shine = (position, strength) => stage.fx.shine(position, strength);
-  fx.opacity = value => stage.fx.opacity(value);
-  fx.glow = value => stage.fx.glow(value);
-  fx.camera = value => stage.fx.camera(value);
-  fx.light = value => stage.fx.light(value);
+  fx.clip = (axis, value, keepAbove) => fxStage.setLogoClip(axis, value, keepAbove);
+  fx.deform = (type, amount, phase) => fxStage.fx.deform(type, amount, phase);
+  fx.dissolve = (amount, style) => fxStage.fx.dissolve(amount, style);
+  fx.outline = (progress, opacity) => fxStage.fx.outline(progress, opacity);
+  fx.portal = progress => fxStage.fx.portal(progress);
+  fx.shine = (position, strength) => fxStage.fx.shine(position, strength);
+  fx.opacity = value => fxStage.fx.opacity(value);
+  fx.glow = value => fxStage.fx.glow(value);
+  fx.camera = value => fxStage.fx.camera(value);
+  fx.light = value => fxStage.fx.light(value);
   fx.view = () => viewYaw;
   const commitMask = op => { requestRetrace(op); markDirty(); };
   maskEditor = initMaskEditor({ getSource: () => source, commit: commitMask });

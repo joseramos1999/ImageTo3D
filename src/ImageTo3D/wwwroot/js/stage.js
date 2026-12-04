@@ -199,10 +199,20 @@ function gridTexture() {
 }
 
 export class Stage {
-  constructor(canvas) {
+  /**
+   * `thumbnail`: a second, small stage of its own for the thumbnails of presets and templates
+   * (app.js): its own renderer and scene, so drawing them never switches, resizes or recompiles
+   * the live view. It draws at its canvas's pixel size, with smaller shadows and mirror, keeps
+   * more reflection environments baked (the presets use many) and every floor it has made.
+   */
+  constructor(canvas, { thumbnail = false } = {}) {
     this.canvas = canvas;
+    this.thumbnail = thumbnail;
+    this.shadowSize = thumbnail ? 1024 : 2048;
+    this.mirrorSize = thumbnail ? 512 : 1536;
+    this.envCacheSize = thumbnail ? 14 : 6;
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+    this.renderer.setPixelRatio(thumbnail ? 1 : Math.min(2, window.devicePixelRatio || 1));
     this.renderer.toneMapping = THREE.NeutralToneMapping;
     this.renderer.toneMappingExposure = 1;
     this.renderer.shadowMap.enabled = true;
@@ -383,6 +393,9 @@ export class Stage {
   // ── Lighting ──
   setLighting(id, gain = this.lightGain) {
     this.lightingId = id; this.lightGain = gain;
+    // Each light that casts a shadow holds a shadow map on the GPU (2048² for the key light):
+    // freed here, or every change of lighting would leave one behind until garbage collection.
+    this.lights.traverse(o => { if (o.isLight) o.dispose(); });
     this.lights.clear();
     const dir = (color, intensity, x, y, z) => {
       const l = new THREE.DirectionalLight(color, intensity * gain);
@@ -437,7 +450,7 @@ export class Stage {
     this.envBase = env * gain;
     this.keyLight = key;
     key.castShadow = true;
-    key.shadow.mapSize.set(2048, 2048);
+    key.shadow.mapSize.set(this.shadowSize, this.shadowSize);
     key.shadow.bias = -0.0004;
     key.shadow.normalBias = 0.02;
     key.shadow.radius = 6;
@@ -470,7 +483,7 @@ export class Stage {
     this.envMaps.set(key, rt);
     const tex = rt.texture;
     // A handful is plenty (each is a few MB of GPU memory); the oldest goes, render target and all.
-    while (this.envMaps.size > 6) {
+    while (this.envMaps.size > this.envCacheSize) {
       const [oldKey, old] = this.envMaps.entries().next().value;
       this.envMaps.delete(oldKey);
       old.dispose();
@@ -507,30 +520,47 @@ export class Stage {
   setFloor(id) {
     if (id === this.floorId && (this.floorGroup.children.length || id === 'none')) return;
     this.floorId = id;
+    if (this.thumbnail) {
+      // The thumbnails' stage goes through the floors over and over: each one is kept once
+      // made, so its shaders stay compiled (three drops a shader no material uses any more).
+      this.floorGroup.clear();
+      this.floorCache ||= new Map();
+      if (!this.floorCache.has(id)) this.floorCache.set(id, this.makeFloor(id));
+      const meshes = this.floorCache.get(id);
+      if (meshes.length) this.floorGroup.add(...meshes);
+      return;
+    }
     this.floorGroup.traverse(o => {
       if (o.geometry) o.geometry.dispose();
       if (o.material) { if (o.material.map) o.material.map.dispose(); o.material.dispose(); }
       if (o.getRenderTarget) o.getRenderTarget().dispose();
     });
     this.floorGroup.clear();
+    const meshes = this.makeFloor(id);
+    if (meshes.length) this.floorGroup.add(...meshes);
+  }
+
+  /** The meshes of floor `id` (children of floorGroup: withBackdrop looks at them one by one). */
+  makeFloor(id) {
+    const out = [];
     const plane = (size = 40) => new THREE.PlaneGeometry(size, size).rotateX(-Math.PI / 2);
     const shadow = (opacity = 0.42) => {
       const m = new THREE.Mesh(plane(), new THREE.ShadowMaterial({ opacity }));
       m.receiveShadow = true;
       m.position.y = 0.002;
-      this.floorGroup.add(m);
+      out.push(m);
     };
 
     switch (id) {
       case 'shadow': shadow(); break;
       case 'mirror': {
         const mirror = new Reflector(new THREE.PlaneGeometry(40, 40), {
-          textureWidth: 1536, textureHeight: 1536, color: 0xffffff, clipBias: 0.003, shader: FadingReflectorShader,
+          textureWidth: this.mirrorSize, textureHeight: this.mirrorSize, color: 0xffffff, clipBias: 0.003, shader: FadingReflectorShader,
         });
         mirror.material.transparent = true;
         mirror.material.depthWrite = false;
         mirror.rotateX(-Math.PI / 2);
-        this.floorGroup.add(mirror);
+        out.push(mirror);
         shadow(0.3);
         break;
       }
@@ -538,7 +568,7 @@ export class Stage {
         const grid = new THREE.Mesh(plane(26), new THREE.MeshBasicMaterial({
           map: gridTexture(), transparent: true, depthWrite: false, color: 0x9aa0b4, opacity: 0.45,
         }));
-        this.floorGroup.add(grid);
+        out.push(grid);
         shadow(0.5);
         break;
       }
@@ -547,11 +577,12 @@ export class Stage {
           map: radialTexture([[0, 'rgba(255,255,255,0.28)'], [0.35, 'rgba(255,255,255,0.09)'], [1, 'rgba(255,255,255,0)']]),
           transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
         }));
-        this.floorGroup.add(spot);
+        out.push(spot);
         shadow(0.55);
         break;
       }
     }
+    return out;
   }
 
   // ── Bloom ──
@@ -644,9 +675,7 @@ export class Stage {
     this.particleDensity = density;
     if (this.particles) {
       this.scene.remove(this.particles);
-      this.particles.geometry.dispose();
-      this.particles.material.map.dispose();
-      this.particles.material.dispose();
+      this.particles.geometry.dispose();   // the material is kept for next time: its shader stays compiled
       this.particles = null;
     }
     if (!on) return;
@@ -662,11 +691,12 @@ export class Stage {
     }
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    const mat = new THREE.PointsMaterial({
+    this.particleMaterial ||= new THREE.PointsMaterial({
       size: 0.09, map: radialTexture([[0, 'rgba(255,255,255,1)'], [0.3, 'rgba(255,255,255,0.6)'], [1, 'rgba(255,255,255,0)']], 64),
-      color, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, sizeAttenuation: true,
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, sizeAttenuation: true,
     });
-    this.particles = new THREE.Points(geo, mat);
+    this.particleMaterial.color.set(color);
+    this.particles = new THREE.Points(geo, this.particleMaterial);
     this.particles.userData.seeds = seeds;
     this.particles.frustumCulled = false;
     this.scene.add(this.particles);

@@ -166,7 +166,10 @@ input[type=range]::-webkit-slider-thumb {
   background-size: 200% 100%; animation: thumb-wait 1.2s linear infinite;
 }
 .preset .thumb:has(img) { animation: none; }
-.preset .thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.preset .thumb img { display: block; width: 100%; height: 100%; object-fit: cover; transition: opacity .25s; }
+/* An image of the previous logo, until its new one is made. */
+.preset .thumb.stale { animation: thumb-wait 1.2s linear infinite; }
+.preset .thumb.stale img { opacity: .35; }
 .preset .name { display: block; padding: 6px 8px 7px; font-size: 12px; font-weight: 600; }
 .preset.on .name { color: var(--accent); }
 @keyframes thumb-wait { from { background-position: 100% 0; } to { background-position: -100% 0; } }
@@ -419,7 +422,8 @@ input[type=color] {
 .template { text-align: left; background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; padding: 0; overflow: hidden; cursor: pointer; color: inherit; font: inherit; display: grid; }
 .template:hover, .template:focus-visible { border-color: var(--accent); outline: none; }
 .template .thumb { aspect-ratio: 16 / 9; background: #0d0d12 linear-gradient(90deg, #15151c 25%, #1d1d26 50%, #15151c 75%) 0 0 / 200% 100%; animation: thumb-wait 1.2s linear infinite; }
-.template .thumb.ready { animation: none; background-size: cover; background-position: center; }
+.template .thumb.ready { animation: none; background-size: cover; background-position: center; transition: opacity .25s; }
+.template .thumb.stale { opacity: .35; }
 .template .info { padding: 8px 10px 10px; display: grid; gap: 3px; }
 .template .name { font-weight: 600; font-size: 13px; }
 .template .tag { font-size: 11px; color: var(--accent); font-variant-numeric: tabular-nums; }
@@ -539,6 +543,12 @@ input[type=color] {
 .preset-tools { grid-column: 1 / -1; display: flex; gap: 6px; }
 .preset-filter { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 5px; }
 .preset-filter .chip { padding: 4px 9px; font-size: 11.5px; }
+/* Shown only if the thumbnails take a while (the fade waits), so a quick batch never flashes it. */
+.thumbs-progress { grid-column: 1 / -1; display: grid; gap: 4px; font-size: 11px; color: var(--muted); animation: thumbs-progress-in .2s .35s both; }
+.thumbs-progress[hidden] { display: none; }
+.thumbs-progress .bar { display: block; height: 3px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.thumbs-progress .bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .25s; }
+@keyframes thumbs-progress-in { from { opacity: 0; } to { opacity: 1; } }
 .preset-tools .look-name { flex: 1; }
 .preset-wrap { position: relative; display: grid; }
 .preset.mine .name::before { content: '★ '; color: var(--accent); }
