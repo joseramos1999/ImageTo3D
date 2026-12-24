@@ -24,6 +24,7 @@ public sealed class UpdateService
         Assembly.GetEntryAssembly()?.GetName().Version is { } v ? new Version(v.Major, v.Minor, Math.Max(0, v.Build)) : new Version(0, 0, 0);
 
     private static readonly HttpClient Http = CreateClient();
+    private static readonly TimeSpan StallTimeout = TimeSpan.FromSeconds(30);
 
     // For testing against a local server: IMAGETO3D_UPDATE_URL points at a release JSON in
     // the GitHub API shape, and lifts the github.com-only rule for its download.
@@ -95,20 +96,30 @@ public sealed class UpdateService
         var path = Path.Combine(dir, Path.GetFileName(release.AssetName));
         var partial = path + ".part";
 
-        using (var resp = await Http.GetAsync(release.AssetUrl, HttpCompletionOption.ResponseHeadersRead, ct))
+        // HttpClient's own timeout ends with the headers: without this one, a connection that goes
+        // quiet halfway would leave the download waiting for ever.
+        using var quiet = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        quiet.CancelAfter(StallTimeout);
+        try
         {
+            using var resp = await Http.GetAsync(release.AssetUrl, HttpCompletionOption.ResponseHeadersRead, quiet.Token);
             resp.EnsureSuccessStatusCode();
-            await using var src = await resp.Content.ReadAsStreamAsync(ct);
+            await using var src = await resp.Content.ReadAsStreamAsync(quiet.Token);
             await using var dst = new FileStream(partial, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20);
             var buffer = new byte[1 << 20];
             long done = 0;
             int read;
-            while ((read = await src.ReadAsync(buffer, ct)) > 0)
+            while ((read = await src.ReadAsync(buffer, quiet.Token)) > 0)
             {
+                quiet.CancelAfter(StallTimeout);
                 await dst.WriteAsync(buffer.AsMemory(0, read), ct);
                 done += read;
                 progress.Report(release.AssetSize > 0 ? (double)done / release.AssetSize : 0);
             }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new IOException("la descarga se ha quedado parada. Comprueba la conexión y vuelve a intentarlo.");
         }
 
         var size = new FileInfo(partial).Length;

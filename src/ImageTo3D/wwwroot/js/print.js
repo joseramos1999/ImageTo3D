@@ -289,7 +289,7 @@ export function buildPrint(logo, opts) {
   } else {
     // Standing: a piece is floating if nothing holds it from below (it doesn't reach the foot).
     const floorZ = o.base !== 'none' ? o.baseThick + 0.05 : 0.05;
-    const floating = pieceShells.filter(s => Math.min(...s.tris.flatMap(t => t.map(v => v.z))) > floorZ).length;
+    const floating = pieceShells.filter(s => s.tris.every(t => t.every(v => v.z > floorZ))).length;
     checks.push(floating
       ? { level: 'warn', text: `${floating} pieza${floating > 1 ? 's' : ''} flotando en el aire de pie: necesitan soportes, o imprime el logo tumbado con base.` }
       : { level: 'ok', text: 'De pie, todas las piezas apoyan.' });

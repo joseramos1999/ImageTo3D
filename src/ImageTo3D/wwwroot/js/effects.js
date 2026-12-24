@@ -190,13 +190,16 @@ export class Effects {
 
   /** A new logo: drop everything built from the old one. */
   reset() {
-    for (const s of [this.dissolveState, this.outlineState]) {
-      if (!s) continue;
-      s.object.parent?.remove(s.object);
-      s.object.traverse(o => { o.geometry?.dispose(); o.material?.dispose?.(); });
-    }
-    this.dissolveState = this.outlineState = null;
+    this.resetDissolve();
+    discard(this.outlineState);
+    this.outlineState = null;
     this.dissolveWanted = this.outlineWanted = null;
+  }
+
+  /** The particles are built again the next time they are drawn. */
+  resetDissolve() {
+    discard(this.dissolveState);
+    this.dissolveState = null;
   }
 
   // ── deform ──
@@ -453,6 +456,11 @@ export class Effects {
 
 
 let dot = null;
+function discard(state) {
+  state?.object.parent?.remove(state.object);
+  state?.object.traverse(o => { o.geometry?.dispose(); o.material?.dispose?.(); });
+}
+
 function dotTexture() {
   if (dot) return dot;
   const c = document.createElement('canvas');

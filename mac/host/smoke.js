@@ -132,9 +132,166 @@ async function runSmoke({ window, dir, waitFor, consoleErrors }) {
   check('Fuentes del texto', text.loaded === text.total, `${text.loaded} de ${text.total}`);
   check('Texto 3D con fuente', /Texto/.test(text.hud) && text.pieces > 0 && text.font === 'Pacifico', `${text.font} · ${text.hud}`);
 
+  await checkWork({ exec, dir, check });
+
   report.consoleErrors = consoleErrors.slice(0, 10);
   report.ok = report.checks.every(c => c.ok);
   return report;
+}
+
+/** The user's work is never lost or mixed: projects, recents, damaged files, exports in progress. */
+async function checkWork({ exec, dir, check }) {
+  const HELPERS = `
+    const q = s => document.querySelector(s), wait = ms => new Promise(r => setTimeout(r, ms));
+    const until = async (test, ms = 20000) => { for (let t = 0; t < ms && !(await test()); t += 50) await wait(50); };
+    const state = window.__app.state, { store } = await import('/js/store.js');
+    const names = async () => (await store.list()).map(p => p.name);
+    const drop = file => { const dt = new DataTransfer(); dt.items.add(file); window.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true })); };
+    const picture = async (name, w, h, type = 'image/png') => {
+      const c = new OffscreenCanvas(w, h), g = c.getContext('2d');
+      if (type === 'image/jpeg') { g.fillStyle = '#fff'; g.fillRect(0, 0, w, h); }
+      g.fillStyle = '#36c'; g.beginPath(); g.arc(w / 2, h / 2, Math.min(w, h) * 0.4, 0, 7); g.fill();
+      return new File([await c.convertToBlob({ type })], name, { type });
+    };
+    const open = async file => { drop(file); await until(() => window.__app.source.name === file.name); await wait(100); };
+    const material = id => q('#materials [data-id=' + id + ']').click();`;
+  const run = async (name, body, ok) => {
+    try {
+      const r = await exec(HELPERS + body);
+      check(name, ok(r), JSON.stringify(r));
+    } catch (e) {
+      check(name, false, e.message);
+    }
+  };
+
+  await run('Un cambio no se pierde al abrir otro archivo', `
+    await open(await picture('uno.png', 400, 400));
+    material('plastic');
+    await wait(2000);
+    material('gold');
+    await open(await picture('dos.png', 300, 300));
+    material('ruby');
+    q('#btn-recent').click();
+    await until(() => !q('#recent-menu').hidden && [...document.querySelectorAll('.recent-name')].some(n => n.textContent === 'uno.png'));
+    [...document.querySelectorAll('.recent-open')].find(b => b.textContent.includes('uno.png')).click();
+    await until(() => window.__app.source.name === 'uno.png' && state.material === 'gold');
+    return { open: window.__app.source.name, material: state.material, dos: (await store.list()).find(p => p.name === 'dos.png').settings.material };`,
+  r => r.open === 'uno.png' && r.material === 'gold' && r.dos === 'ruby');
+
+  await run('El proyecto quitado de recientes se vuelve a guardar', `
+    await wait(1800);
+    q('#btn-recent').click();
+    await until(() => q('.recent.current .recent-name')?.textContent === 'uno.png');
+    q('.recent.current .recent-del').click();
+    await until(async () => !(await names()).includes('uno.png'));
+    const removed = !(await names()).includes('uno.png');
+    material('copper');
+    await until(async () => (await names()).includes('uno.png'), 6000);
+    return { removed, back: (await names()).includes('uno.png') };`,
+  r => r.removed && r.back);
+
+  await run('Un proyecto dañado se abre con valores válidos', `
+    const { serializeProject } = await import('/js/project.js');
+    const settings = { ...state, speed: 0, seconds: 'x', scale: 'y', depth: null, material: 'nada' };
+    drop(new File([await serializeProject({ name: 'roto.png', settings, mask: {}, camera: { p: [null, 0, 'x'], t: [0, 0, 0] }, image: { name: 'roto.png', blob: await picture('roto.png', 300, 300) } })], 'roto.i3d'));
+    await until(() => window.__app.source.name === 'roto.png');
+    await wait(300);
+    const { speed, seconds, scale, depth, material: m } = state, { rotation } = window.__app.stage.motion, cam = window.__app.stage.camera.position;
+    return { speed, seconds, scale, depth, m, finite: [rotation.x, rotation.y, rotation.z, cam.x, cam.y, cam.z].every(Number.isFinite) };`,
+  r => r.speed === 0.1 && r.seconds === 6 && r.scale === 1 && r.depth === 0.4 && r.m === 'logo' && r.finite);
+
+  await run('Todos los ajustes pasan la validación sin cambiar', `
+    const { sanitizeWork } = await import('/js/looks.js');
+    const { PRESETS } = await import('/js/presets.js'), { TEMPLATES } = await import('/js/templates.js');
+    const changed = set => { const clean = sanitizeWork(set); return Object.keys(set).filter(k => JSON.stringify(clean[k]) !== JSON.stringify(set[k])); };
+    const bad = [{ id: 'state', set: { ...state } }, ...PRESETS, ...TEMPLATES].flatMap(x => changed(x.set).map(k => x.id + '.' + k));
+    return { keys: Object.keys(state).length, bad };`,
+  r => r.keys > 40 && !r.bad.length);
+
+  await run('La última imagen soltada es la que queda', `
+    const decode = window.createImageBitmap;
+    window.createImageBitmap = async (from, ...rest) => { if (from.name === 'lenta.png') await wait(1200); return decode.call(window, from, ...rest); };
+    drop(await picture('lenta.png', 300, 300));
+    await open(await picture('ultima.png', 300, 300));
+    await wait(2500);
+    window.createImageBitmap = decode;
+    return window.__app.source.name;`,
+  r => r === 'ultima.png');
+
+  await run('Cambiar el suavizado mientras carga una imagen no las mezcla', `
+    const c = new OffscreenCanvas(600, 200);
+    c.getContext('2d').fillRect(50, 50, 500, 100);
+    await open(new File([await c.convertToBlob({ type: 'image/png' })], 'ancha.png', { type: 'image/png' }));
+    await wait(500);
+    drop(await picture('redonda.png', 4000, 4000));
+    await until(() => q('#stage').classList.contains('busy'));   // read, and now being traced
+    const s = q('.slider[data-key=smooth] input');
+    s.value = s.value === '3' ? '4' : '3';
+    s.dispatchEvent(new Event('input'));
+    await until(() => window.__app.source.name === 'redonda.png' && !q('#stage').classList.contains('busy'));
+    await wait(1500);
+    const { x, y } = window.__app.logo.userData.size;
+    return { open: window.__app.source.name, ratio: +(x / y).toFixed(2) };`,
+  r => r.open === 'redonda.png' && r.ratio === 1);
+
+  await run('Una foto grande girada (EXIF) no se deforma', `
+    const jpg = new Uint8Array(await (await picture('foto.jpg', 5000, 3000, 'image/jpeg')).arrayBuffer());
+    const exif = [0xff, 0xe1, 0, 34, 0x45, 0x78, 0x69, 0x66, 0, 0, 0x4d, 0x4d, 0, 0x2a, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0];
+    const { decodeImage } = await import('/js/imaging.js');
+    const { bitmap, width, height } = await decodeImage(new File([jpg.slice(0, 2), new Uint8Array(exif), jpg.slice(2)], 'foto.jpg', { type: 'image/jpeg' }));
+    return { bitmap: [bitmap.width, bitmap.height], shown: [width, height] };`,
+  r => r.shown.join() === '3000,5000' && Math.abs(r.bitmap[0] / r.bitmap[1] - 0.6) < 0.001);
+
+  await run('STL de pie con muchos detalles', `
+    const c = new OffscreenCanvas(2000, 2000), g = c.getContext('2d');
+    g.beginPath();
+    for (let i = 0; i < 1400; i++) { const r = i % 2 ? 940 : 700, a = i / 700 * Math.PI; g.lineTo(1000 + Math.cos(a) * r, 1000 + Math.sin(a) * r); }
+    g.fill();
+    await open(new File([await c.convertToBlob({ type: 'image/png' })], 'puas.png', { type: 'image/png' }));
+    const { buildPrint } = await import('/js/print.js');
+    const part = buildPrint(window.__app.logo, { widthMm: 100, base: 'none', margin: 3, baseThick: 2, orient: 'stand', minWall: 0.8 });
+    return { checks: part.checks.length, vertices: window.__app.logo.children[0].geometry.attributes.position.count };`,
+  r => r.checks > 0 && r.vertices > 150000);
+
+  await run('El suelo queda por debajo de los keyframes', `
+    const { keysTimeline } = await import('/js/keys.js');
+    const low = points => keysTimeline({ ease: 'linear', loop: false, points }, 4).lowest({ x: 4, y: 1, z: 0.5 });
+    return { still: low([{}, {}, {}]), turned: low([{}, { rz: 90 }, { rz: 180 }]), down: low([{}, { py: -2 }, {}]), hidden: low([{ py: -3, op: 0 }, { py: 0 }, {}]) < 3 };`,
+  r => r.still === 0.5 && r.turned > 2 && r.down === 2.5 && r.hidden);
+
+  await run('Nada cambia el trabajo durante una exportación', `
+    await open(await picture('mio.png', 400, 400));
+    material('gold'); await wait(600); material('ruby'); await wait(600);
+    q('#format [data-v=mp4]').click();
+    Object.assign(state, { mode: 'single', anim: 'rotate-y', seconds: 20 });
+    q('#btn-export').click();
+    await until(() => !q('#progress').hidden);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true }));
+    drop(await picture('soltado.png', 300, 300));
+    await wait(800);
+    const during = { exporting: !q('#progress').hidden, open: window.__app.source.name, material: state.material, locked: q('.layout').inert };
+    q('#btn-cancel').click();
+    await until(() => q('#progress').hidden && !q('.layout').inert);
+    return { ...during, unlocked: !q('.layout').inert };`,
+  r => r.exporting && r.open === 'mio.png' && r.material === 'ruby' && r.locked && r.unlocked);
+
+  // Exporting over an existing file: it is replaced only by a complete one.
+  const target = path.join(dir, 'mismo-nombre.mp4');
+  const write = (text, end) => exec(`
+    const { openSink } = await import('/js/filesink.js');
+    const sink = await openSink('mismo-nombre.mp4');
+    sink.write(0, new TextEncoder().encode('${text}'));
+    await sink.${end}();`);
+  try {
+    fs.writeFileSync(target, 'el de antes');
+    await write('a medias', 'abort');
+    const cancelled = fs.readFileSync(target, 'utf8');
+    await write('nuevo', 'close');
+    const closed = fs.readFileSync(target, 'utf8'), left = fs.readdirSync(dir).filter(f => f.endsWith('.part'));
+    check('Cancelar no borra el archivo que se iba a reemplazar', cancelled === 'el de antes' && closed === 'nuevo' && !left.length, `${cancelled} → ${closed}`);
+  } catch (e) {
+    check('Cancelar no borra el archivo que se iba a reemplazar', false, e.message);
+  }
 }
 
 /** On a machine with no GPU (GitHub's Intel Macs) the engine cannot start: check that the app

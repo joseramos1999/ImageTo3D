@@ -67,7 +67,7 @@ function interpolate(keys, id, u) {
 /** Whether any point leaves this parameter off its resting value (so its effect is needed). */
 const used = (keys, id) => keys.points.some(p => Math.abs(keyValue(p, id) - rest[id]) > 1e-6);
 
-/** The keyframes as a timeline: { kind: 'keys', clip, pose(t, motion, pieces) }. */
+/** The keyframes as a timeline: { kind: 'keys', clip, pose(t, motion, pieces), lowest(size) }. */
 export function keysTimeline(keys = DEFAULT_KEYS, seconds = 6) {
   const deg = Math.PI / 180;
   const k = { ...DEFAULT_KEYS, ...keys, points: [0, 1, 2].map(i => keys?.points?.[i] || {}) };
@@ -76,6 +76,21 @@ export function keysTimeline(keys = DEFAULT_KEYS, seconds = 6) {
     kind: 'keys',
     clip: seconds,
     keys: k,
+    /** How far below its resting centre the clip takes a logo of this size (x, y, z). Instants where it
+     *  is more transparent than not don't count: a fade in from below would sink the floor for all of it. */
+    lowest(size) {
+      let low = 0;
+      for (let i = 0; i <= 60; i++) {
+        const v = id => interpolate(k, id, i / 60);
+        if (v('op') < 0.5) continue;
+        const [x, y, z] = [v('rx') * deg, v('ry') * deg, v('rz') * deg], { sin, cos, abs } = Math;
+        // Half the turned box's height: the rotation's y row (Euler XYZ, as pose() turns it).
+        const half = (abs(cos(x) * sin(z) + sin(x) * sin(y) * cos(z)) * size.x +
+          abs(cos(x) * cos(z) - sin(x) * sin(y) * sin(z)) * size.y + abs(sin(x) * cos(y)) * size.z) / 2;
+        low = Math.max(low, half * Math.max(0.001, v('s')) - v('py'));
+      }
+      return low;
+    },
     pose(t, motion, pieces) {
       resetPose(motion, pieces);
       const u = seconds > 0 ? t / seconds : 0, v = id => interpolate(k, id, u);

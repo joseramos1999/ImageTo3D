@@ -24,6 +24,8 @@ app.setName('ImageTo3D');
 // CI Macs are virtual machines, often without a usable GPU: let the smoke test fall back to
 // Chrome's software WebGL instead of failing (a real Mac always has Metal).
 if (SMOKE) app.commandLine.appendSwitch('enable-unsafe-swiftshader');
+// It opens and removes projects: never in the user's own profile.
+if (SMOKE) app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'imageto3d-smoke-profile-')));
 // GitHub's Intel Macs have neither a GPU nor a working software WebGL: there
 // (IMAGETO3D_SMOKE_NO_GPU=1) the engine's WebGL error is expected and the test checks the rest.
 const SMOKE_NO_GPU = SMOKE && process.env.IMAGETO3D_SMOKE_NO_GPU === '1';
@@ -113,6 +115,7 @@ ipcMain.on('host', (event, msg) => {
     case 'ready':
       ready = true;
       clearTimeout(readyTimer);
+      files.discardAll();   // left by a page that crashed or was reloaded mid-export
       post({ type: 'host-info', version: app.getVersion(), platform: process.platform });
       if (pendingProject) { const f = pendingProject; pendingProject = null; openProject(f); }
       if (SMOKE) { smoke(); break; }

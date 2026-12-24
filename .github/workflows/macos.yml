@@ -97,7 +97,9 @@ jobs:
   publish:
     name: Adjuntar a la release
     needs: build
-    if: github.event.release.tag_name != '' || inputs.tag != ''
+    # Also when only one of the two built (GitHub can run out of Macs): its files are uploaded
+    # only after passing the smoke test, and «Re-run failed jobs» adds the other's later.
+    if: ${{ always() && (github.event.release.tag_name != '' || inputs.tag != '') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

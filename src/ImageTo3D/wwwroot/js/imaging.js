@@ -71,6 +71,19 @@ export function checkLimits(bytes, size) {
   }
 }
 
+/** Loads a file as an <img> and hands it to use(). Its natural size is the one shown: a photo's
+ *  EXIF rotation included. */
+async function withImage(file, use) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    await new Promise((ok, ko) => { img.onload = ok; img.onerror = () => ko(new Error('decode')); img.src = url; });
+    return use(img);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 const fitOpts = (w, h, max) => {
   if (Math.max(w, h) <= max) return {};
   const k = max / Math.max(w, h);
@@ -86,21 +99,18 @@ export async function decodeImage(file) {
 
   if (file.type === 'image/svg+xml') {
     // Vectors are rasterised at 2048 px so the tracer sees crisp edges whatever the SVG's own size.
-    const url = URL.createObjectURL(file);
-    try {
-      const img = new Image();
-      await new Promise((ok, ko) => { img.onload = ok; img.onerror = () => ko(new Error('decode')); img.src = url; });
+    return withImage(file, img => {
       const w = img.naturalWidth || 1024, h = img.naturalHeight || 1024, k = 2048 / Math.max(w, h);
       const c = new OffscreenCanvas(Math.round(w * k), Math.round(h * k));
       c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
       return { bitmap: c.transferToImageBitmap(), width: w, height: h };
-    } finally {
-      URL.revokeObjectURL(url);
-    }
+    });
   }
 
-  const size = await readImageSize(file);
+  let size = await readImageSize(file);
   checkLimits(file.size, size);
+  // The decoder turns a photo by its EXIF before resizing it, and the header's size is the unturned one.
+  if (size && Math.max(size.w, size.h) > LIMITS.workSide) size = await withImage(file, img => ({ w: img.naturalWidth, h: img.naturalHeight }));
   let bitmap = await createImageBitmap(file, size ? fitOpts(size.w, size.h, LIMITS.workSide) : {});
   if (!size) {
     // Unknown header: decoded at full size, so at least don't keep the big one around.

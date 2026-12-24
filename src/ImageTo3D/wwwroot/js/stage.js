@@ -352,19 +352,21 @@ export class Stage {
     this.updateFloorHeight();
   }
 
-  /** Floor sits under the logo; animations that rotate it end-over-end need more room. */
-  updateFloorHeight(tall = this.tallAnim) {
+  /** Floor sits under the logo; animations that rotate it end-over-end need more room, and
+   *  keyframes can take it lower still (`low`, from its centre). */
+  updateFloorHeight(tall = this.tallAnim, low = this.animLow || 0) {
     this.tallAnim = tall;
+    this.animLow = low;
     const s = this.root.scale.x, sz = this.logoSize;
-    const reach = tall ? Math.hypot(sz.x, sz.y, sz.z) / 2 : sz.y / 2 + 0.15;
+    const reach = Math.max(low, tall ? Math.hypot(sz.x, sz.y, sz.z) / 2 : sz.y / 2 + 0.15);
     this.floorY = -(reach * s) - 0.35;
     this.floorGroup.position.y = this.floorY;
     if (this.keyLight) this.fitShadow();
   }
 
   /** Places the camera so the logo fills the frame comfortably. */
-  frame(round = false) {
-    this.camera.position.copy(this.framePosition(round));
+  frame() {
+    this.camera.position.copy(this.framePosition());
     this.controls.target.set(0, 0, 0);
     this.controls.update();
   }
@@ -378,14 +380,13 @@ export class Stage {
   }
 
   /** Where frame() puts the camera (aiming at the origin), without moving it. */
-  framePosition(round = false) {
+  framePosition() {
     const s = this.root.scale.x, sz = this.logoSize;
     const vfov = THREE.MathUtils.degToRad(this.camera.fov);
     const hfov = 2 * Math.atan(Math.tan(vfov / 2) * this.camera.aspect);
     const margin = 1.3;
-    const d0 = Math.hypot(sz.x, sz.y), fw = round ? d0 : sz.x, fh = round ? d0 : sz.y;   // round: frame the swept circle
-    const dv = (fh * s / 2 * margin) / Math.tan(vfov / 2);
-    const dh = (fw * s / 2 * margin) / Math.tan(hfov / 2);
+    const dv = (sz.y * s / 2 * margin) / Math.tan(vfov / 2);
+    const dh = (sz.x * s / 2 * margin) / Math.tan(hfov / 2);
     const d = Math.max(dv, dh, 4) + sz.z * s / 2;
     return new THREE.Vector3(0, d * 0.1, d);
   }
@@ -670,7 +671,7 @@ export class Stage {
 
 
   // ── Particles (seamless: positions are periodic in the camera cycle) ──
-  setParticles(on, density = 1, color = '#ffffff') {
+  setParticles(on, density = 1) {
     if (on === !!this.particles && (!on || density === this.particleDensity)) return;
     this.particleDensity = density;
     if (this.particles) {
@@ -695,7 +696,6 @@ export class Stage {
       size: 0.09, map: radialTexture([[0, 'rgba(255,255,255,1)'], [0.3, 'rgba(255,255,255,0.6)'], [1, 'rgba(255,255,255,0)']], 64),
       transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, sizeAttenuation: true,
     });
-    this.particleMaterial.color.set(color);
     this.particles = new THREE.Points(geo, this.particleMaterial);
     this.particles.userData.seeds = seeds;
     this.particles.frustumCulled = false;
@@ -718,9 +718,9 @@ export class Stage {
    * Renders one frame. `cycle` (0..1) is the camera-move / particle phase.
    * The camera move is applied on top of the user's orbit and undone afterwards.
    */
-  render(cycle = 0, { transparent = false } = {}) {
+  render(cycle = 0) {
     const undo = this.prepareFrame(cycle);
-    this.withBackdrop(transparent || this.transparent, () => this.composer.render());
+    this.withBackdrop(this.transparent, () => this.composer.render());
     undo();
   }
 
@@ -778,7 +778,7 @@ export class Stage {
    * also works over a transparent background), then the bloom and the output run once on the
    * average. Deterministic like everything else: the instants are fixed by the frame's time.
    */
-  renderBlurred(cycles, pose, { transparent = false } = {}) {
+  renderBlurred(cycles, pose) {
     const read = this.composer.readBuffer, w = read.width, h = read.height;
     if (!this.blur || this.blur.w !== w || this.blur.h !== h || this.blur.samples !== read.samples) {
       this.disposeBlur();
@@ -804,7 +804,7 @@ export class Stage {
     }
     const b = this.blur, r = this.renderer, n = cycles.length;
     const prevTarget = r.getRenderTarget(), autoClear = r.autoClear;
-    this.withBackdrop(transparent || this.transparent, () => {
+    this.withBackdrop(this.transparent, () => {
       for (let k = 0; k < n; k++) {
         pose(k);
         const undo = this.prepareFrame(cycles[k]);

@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
@@ -18,12 +19,9 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        Closing += OnClosing;
         // A window closed mid-export leaves no half-written video behind.
-        Closed += (_, _) =>
-        {
-            foreach (var sink in _sinks.Values) sink.Discard();
-            _sinks.Clear();
-        };
+        Closed += (_, _) => DiscardSinks();
         var args = Environment.GetCommandLineArgs();
         if (args.Length > 1 && File.Exists(args[1]) &&
             string.Equals(Path.GetExtension(args[1]), ".i3d", StringComparison.OrdinalIgnoreCase))
@@ -96,9 +94,24 @@ public partial class MainWindow : Window
     // scene are up, so a failure in between still ends on a recoverable error screen.
     private readonly System.Windows.Threading.DispatcherTimer _readyTimer = new();
 
+    // Closing the window ends the page before it can store the last changes, so it is asked to
+    // first; no answer in a few seconds, or a second click on ✕, closes it all the same.
+    private bool _engineReady;
+
+    private void OnClosing(object? sender, CancelEventArgs e)
+    {
+        if (!_engineReady) return;
+        _engineReady = false;
+        e.Cancel = true;
+        Post(new { type = "closing" });
+        _ = Task.Delay(TimeSpan.FromSeconds(3)).ContinueWith(_ => Dispatcher.BeginInvoke(Close));
+    }
+
     private void Navigate()
     {
+        _engineReady = false;
         ErrorPanel.Visibility = Visibility.Collapsed;
+        Web.Visibility = Visibility.Visible;
         Splash.Visibility = Visibility.Visible;
         Web.CoreWebView2.Navigate($"https://{Host}/index.html");
     }
@@ -116,9 +129,14 @@ public partial class MainWindow : Window
 
     private void OnProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
     {
-        // The browser process going away takes the whole control with it; renderer or GPU
-        // crashes can be recovered by reloading the page.
+        // The browser process going away takes the whole control with it; a renderer crash can be
+        // recovered by reloading the page. The rest (GPU, utility…) WebView2 restarts by itself.
         var fatal = e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited;
+        if (!fatal && e.ProcessFailedKind != CoreWebView2ProcessFailedKind.RenderProcessExited)
+        {
+            Debug.WriteLine($"WebView2 process failed: {e.ProcessFailedKind}");
+            return;
+        }
         ShowError(fatal
             ? "El componente WebView2 se ha cerrado inesperadamente. Cierra y vuelve a abrir la aplicación."
             : $"El motor 3D se ha detenido ({e.ProcessFailedKind}). Tu último trabajo se recupera al reintentar.",
@@ -128,7 +146,9 @@ public partial class MainWindow : Window
     private void ShowError(string message, bool canRetry = true)
     {
         _readyTimer.Stop();
+        _engineReady = false;
         Splash.Visibility = Visibility.Collapsed;
+        Web.Visibility = Visibility.Hidden;   // a native window: it would cover the panel
         ErrorText.Text = message;
         RetryButton.Visibility = canRetry ? Visibility.Visible : Visibility.Collapsed;
         ErrorPanel.Visibility = Visibility.Visible;
@@ -141,6 +161,7 @@ public partial class MainWindow : Window
         {
             // WebView2 never started (see InitWebViewAsync): try the whole setup again.
             ErrorPanel.Visibility = Visibility.Collapsed;
+            Web.Visibility = Visibility.Visible;
             Splash.Visibility = Visibility.Visible;
             _ = InitWebViewAsync();
         }
@@ -226,7 +247,11 @@ public partial class MainWindow : Window
                     break;
                 case "ready":
                     _readyTimer.Stop();
+                    DiscardSinks();   // left by a page that crashed or was reloaded mid-export
                     Splash.Visibility = Visibility.Collapsed;
+                    ErrorPanel.Visibility = Visibility.Collapsed;   // it was only slow to start
+                    Web.Visibility = Visibility.Visible;
+                    _engineReady = true;
                     OpenPendingProject();
                     Post(new { type = "host-info", version = UpdateService.Current.ToString() });
                     StartUpdateChecks();
@@ -241,6 +266,9 @@ public partial class MainWindow : Window
                     // Only the page of the version on offer, and only on this project's GitHub.
                     if (_available is { } offered && UpdateService.IsReleasePage(offered.PageUrl))
                         Process.Start(new ProcessStartInfo(offered.PageUrl) { UseShellExecute = true });
+                    break;
+                case "closing-ready":
+                    Dispatcher.BeginInvoke(Close);
                     break;
                 case "engine-error":
                     ShowError("El motor 3D no pudo arrancar: " + (msg.GetProperty("message").GetString() ?? "error desconocido"));
@@ -260,12 +288,33 @@ public partial class MainWindow : Window
     // The chunks travel through a buffer shared with the page: the engine copies each one
     // in and says where it goes ("file-write-shared"), with no base64 or JSON in between
     // (an uncompressed AVI moves ~8 MB per frame). Base64 "file-write" is the fallback.
-    private sealed record Sink(FileStream Stream, string Path, CoreWebView2SharedBuffer? Shared)
+    // An export over an existing file is written beside it (Written) and takes its place only
+    // once complete: cancelled or failed, the old file is still there.
+    private sealed record Sink(FileStream Stream, string Path, string Written, CoreWebView2SharedBuffer? Shared)
     {
-        public void Discard()
+        /// <summary>Closes the finished file and returns the path it ended up at.</summary>
+        public string Finish()
         {
             Dispose();
-            try { File.Delete(Path); } catch (IOException) { /* best effort */ }
+            if (Written == Path) return Path;
+            try
+            {
+                File.Move(Written, Path, overwrite: true);
+                return Path;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // The old file is open in another program: the new one is kept under a free name.
+                var free = FreePath(Path);
+                File.Move(Written, free);
+                return free;
+            }
+        }
+
+        public void Discard()
+        {
+            try { Dispose(); } catch (IOException) { /* disk full: it is deleted anyway */ }
+            try { File.Delete(Written); } catch (IOException) { /* best effort */ }
         }
 
         public void Dispose()
@@ -278,6 +327,12 @@ public partial class MainWindow : Window
     private const int SharedBufferBytes = 16 << 20;
     private readonly Dictionary<string, Sink> _sinks = new();
     private byte[]? _copyBuffer;
+
+    private void DiscardSinks()
+    {
+        foreach (var sink in _sinks.Values) sink.Discard();
+        _sinks.Clear();
+    }
 
     private void OnFileMessage(JsonElement msg)
     {
@@ -317,13 +372,14 @@ public partial class MainWindow : Window
                     Post(new { type = "file-ack", id });
                     break;
                 case "file-close":
-                    if (_sinks.Remove(id, out var done))
+                    if (_sinks.TryGetValue(id, out var done))
                     {
-                        done.Dispose();
+                        var savedAs = done.Finish();
+                        _sinks.Remove(id);   // only now: a failed close is discarded below
                         Post(new { type = "file-closed", id });
                         // A batch announces its files itself, not one notice per file.
                         var quiet = msg.TryGetProperty("quiet", out var q) && q.ValueKind == JsonValueKind.True;
-                        if (!quiet) Post(new { type = "saved", path = done.Path });
+                        if (!quiet) Post(new { type = "saved", path = savedAs });
                     }
                     break;
                 case "file-abort":
@@ -406,10 +462,14 @@ public partial class MainWindow : Window
             throw new IOException("Esa carpeta no se ha elegido para el lote.");
         if (string.IsNullOrWhiteSpace(name) || name != Path.GetFileName(name) || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || name.Trim('.').Length == 0)
             throw new IOException("Nombre de archivo no válido.");
-        var path = Path.Combine(dir, name);
-        var stem = Path.GetFileNameWithoutExtension(name);
-        var ext = Path.GetExtension(name);
-        for (var n = 2; File.Exists(path); n++) path = Path.Combine(dir, $"{stem} ({n}){ext}");
+        return FreePath(Path.Combine(dir, name));
+    }
+
+    private static string FreePath(string wanted)
+    {
+        var path = wanted;
+        for (var n = 2; File.Exists(path); n++)
+            path = Path.Combine(Path.GetDirectoryName(wanted)!, $"{Path.GetFileNameWithoutExtension(wanted)} ({n}){Path.GetExtension(wanted)}");
         return path;
     }
 
@@ -417,7 +477,13 @@ public partial class MainWindow : Window
     {
         try
         {
-            var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read, 1 << 20);
+            var written = path;
+            if (File.Exists(path))
+            {
+                using (File.OpenWrite(path)) { }   // read-only or in use: said now, not after the render
+                written = path + ".imageto3d.part";
+            }
+            var fs = new FileStream(written, FileMode.Create, FileAccess.Write, FileShare.Read, 1 << 20);
             CoreWebView2SharedBuffer? shared = null;
             try
             {
@@ -432,7 +498,7 @@ public partial class MainWindow : Window
                 shared?.Dispose();
                 shared = null;
             }
-            _sinks[id] = new Sink(fs, path, shared);
+            _sinks[id] = new Sink(fs, path, written, shared);
             Post(new { type = "file-opened", id, path });
         }
         catch (Exception ex)

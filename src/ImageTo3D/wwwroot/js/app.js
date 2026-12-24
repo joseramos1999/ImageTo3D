@@ -6,12 +6,12 @@ import { decodeImage, previewBitmap, ImageTooLargeError, LIMITS } from './imagin
 import { pipeline } from './pipeline.js';
 import { initMaskUI } from './mask-ui.js';
 import { initMaskEditor } from './mask-editor.js';
-import { store } from './store.js';
+import { store, MAX_RECENT } from './store.js';
 import { History, workSettings, serializeProject, readProjectFile, PROJECT_EXT } from './project.js';
 import { MATERIALS, BEVEL_MATERIALS, createMaterials, disposeMaterials, materialBase } from './materials.js';
 import { ANIMATIONS, getAnimation, poseAt, fitLoop, resetPose, stillTime, fx, intensity, migrateAnimationSettings } from './animations.js';
 import { renderSequencePanel, sequenceParts, sequenceTimeline } from './sequence-ui.js';
-import { initUpdates } from './update-ui.js';
+import { initUpdates, updateRunning } from './update-ui.js';
 import { PRESETS, PRESET_CATEGORIES, matchesPreset } from './presets.js';
 import { Stage, LIGHTING, FLOORS, CAMERA_MOVES, BACKGROUNDS } from './stage.js';
 import { ENVIRONMENTS } from './environments.js';
@@ -29,7 +29,7 @@ import { keysTimeline, DEFAULT_KEYS } from './keys.js';
 import { renderKeysPanel } from './keys-ui.js';
 import { buildPrint } from './print.js';
 import { TEMPLATES } from './templates.js';
-import { LOOK_EXT, NAME_MAX, lookFromState, lookSettings, matchesLook, serializeLook, readLookFile, sanitizeLook } from './looks.js';
+import { LOOK_EXT, NAME_MAX, lookFromState, lookSettings, matchesLook, serializeLook, readLookFile, sanitizeWork } from './looks.js';
 import { DEFAULT_RELIEF } from './relief.js';
 
 const $ = sel => document.querySelector(sel);
@@ -52,13 +52,8 @@ const DEFAULTS = {
 /** Settings from older versions (sizes, chained intro / outro) brought up to date. */
 /** Before 1.2, «Laterales: Color» only applied to «Colores del logo» (and there was no «Bisel»). */
 const migrateSides = s => (s && s.bevelMat === undefined && s.sideMode === 'custom' && s.material && s.material !== 'logo' ? { ...s, sideMode: 'logo' } : s);
-/** Material tuning and intensities come from files too: only valid values (as a look's). */
-const migrateTuning = s => {
-  if (!s || (!('tune' in s) && !('intensity' in s))) return s;
-  const clean = sanitizeLook({ tune: s.tune, intensity: s.intensity });
-  return { ...s, tune: clean.tune || {}, intensity: clean.intensity || {} };
-};
-const migrate = s => migrateTuning(migrateSides(migrateAnimationSettings(migrateSettings(s))));
+/** They come from files and storage, which can be damaged: a bad value is dropped and its default stays. */
+const migrate = s => sanitizeWork(migrateSides(migrateAnimationSettings(migrateSettings(s))));
 const STORE_KEY = 'imageto3d.settings.v1';
 const FONT_KEY = 'imageto3d.textFont';   // the text generator's last font (per computer, not part of a work)
 const state = { ...DEFAULTS };
@@ -78,6 +73,7 @@ let source = null;     // { name, blob, thumbUrl, mask, meta, key, colorTex, out
 let logo = null;       // THREE.Group of piece meshes
 let materials = [];
 let exporting = false, cancelExport = false, batching = false;
+let exportRun = false;   // an export from its click to its end, the save dialog included (`exporting`: only while it draws)
 let maskUI = null, maskEditor = null, reliefUI = null;
 
 // ───────── source loading ─────────
@@ -85,6 +81,17 @@ let maskUI = null, maskEditor = null, reliefUI = null;
 // extrusion happens here. Every request bumps `pipeJob`, so a slow result that has been
 // overtaken by a newer one is dropped instead of overwriting it.
 let pipeJob = 0;
+let loading = null;      // the image load in flight
+
+/** Work on its way in (a file being read, a trace running): an export waits for it, so the logo
+ *  never changes under it. */
+const incoming = new Set();
+function arriving(promise) {
+  incoming.add(promise);
+  promise.catch(() => {}).finally(() => incoming.delete(promise));
+  return promise;
+}
+async function settled() { while (incoming.size) await Promise.allSettled([...incoming]); }
 
 function setBusy(on) {
   clearTimeout(setBusy.t);
@@ -96,7 +103,13 @@ function setBusy(on) {
 const NO_SHAPE_MSG = 'No se encontró la forma del logo. Ajusta la máscara (modo de fondo y umbral) en «Recorte».';
 
 /** Takes ownership of `bitmap`. `blob` is the original file, kept for saving projects. */
-async function loadSource(bitmap, { name, blob, thumbUrl = null, mask = DEFAULT_MASK }) {
+function loadSource(bitmap, options) {
+  const job = traceSource(bitmap, options).finally(() => { if (loading === job) loading = null; });
+  loading = job;
+  return job;
+}
+
+async function traceSource(bitmap, { name, blob, thumbUrl = null, mask = DEFAULT_MASK }) {
   const job = ++pipeJob;
   const legacyVector = mask.vectorRev === 1;   // a project saved before 1.2 (see buildVector)
   setBusy(true);
@@ -159,6 +172,8 @@ const usingVector = () => !!(source?.vector && source.mask.vector !== false);
 /** Re-runs the pipeline for the current image: 'mask' redoes everything, 'outlines' only
  *  the smoothing / denoise / holes step. */
 async function retrace(op) {
+  // The worker already holds the image being loaded: retraced now, its shape would go to the old source.
+  while (loading) await loading;
   if (!source) return;
   const job = ++pipeJob;
   setBusy(true);
@@ -263,7 +278,7 @@ function frameCamera() {
   // through every reframe (changing animation, intensity…).
   const userScale = stage.root.scale.x;
   stage.root.scale.setScalar(1);
-  stage.frame(false);
+  stage.frame();
   if (!logo?.children.length) { stage.root.scale.setScalar(userScale); return; }
   const cam = stage.camera, target = stage.controls.target.clone();
   const dir = cam.position.clone().sub(target).normalize(), d0 = cam.position.distanceTo(target);
@@ -338,13 +353,13 @@ function requestRetrace(op) {
   retraceNext = retraceNext === 'mask' || op === 'mask' ? 'mask' : 'outlines';
   if (retraceRunning) return;
   retraceRunning = true;
-  (async () => {
+  arriving((async () => {
     try {
       while (retraceNext) { const next = retraceNext; retraceNext = null; await retrace(next); }
     } finally {
       retraceRunning = false;
     }
-  })();
+  })());
 }
 
 function rebuildOutlines() { requestRetrace('outlines'); }
@@ -494,6 +509,7 @@ function renderPrintPreview(group, target) {
   stage.motion.rotation.set(0, 0, 0);
   restore();
   stage.setLogo(prev);
+  group.children.forEach(m => m.geometry.dispose());
   face.dispose();
   base.dispose();
 }
@@ -562,6 +578,7 @@ function applyMaterials() {
 /** Gives each piece its material for the current `state` (decorated for stage `st`) and returns
  *  every material made, so the caller can dispose them when they are replaced. */
 function dressLogo(pieces, st) {
+  st.fx.resetDissolve();   // its particles copy the materials' colours
   const opts = { logoMap: source?.colorTex, color: state.color, sideMode: state.sideMode, sideColor: state.sideColor, bevelMat: state.bevelMat, bevelColor: state.bevelColor };
   const base = createMaterials(state.material, { ...opts, tune: tuneOf(state.material) });
   // With layers, each piece is one colour. A layer with its own material takes that colour as
@@ -598,10 +615,21 @@ function dressLogo(pieces, st) {
   return made;
 }
 
-async function openFile(file) {
+/** The work can't be replaced or undone while it is being exported: says so and returns true. */
+function refusedByExport() {
+  if (!exportRun && !batch.running) return false;
+  toast('Espera a que termine la exportación, o cancélala.', 'error');
+  return true;
+}
+
+function openFile(file) {
+  return refusedByExport() ? undefined : arriving(readFile(file));
+}
+
+async function readFile(file) {
   if (file?.name?.toLowerCase().endsWith('.' + LOOK_EXT)) return importLook(file);
-  openGeneration++;
-  if (file?.name?.toLowerCase().endsWith('.' + PROJECT_EXT)) return openProjectFile(file);
+  const generation = ++openGeneration;
+  if (file?.name?.toLowerCase().endsWith('.' + PROJECT_EXT)) return openProjectFile(file, generation);
   if (!file || !file.type.startsWith('image/')) { toast('Ese archivo no es una imagen.', 'error'); return; }
   let decoded;
   try {
@@ -612,6 +640,8 @@ async function openFile(file) {
     return;
   }
   const { bitmap, width, height } = decoded;
+  await keepWork();
+  if (generation !== openGeneration) { bitmap.close(); return; }   // something else was opened meanwhile
   const ok = await loadSource(bitmap, { name: file.name, blob: file, thumbUrl: URL.createObjectURL(file) });
   if (!ok) return;
   startProject();
@@ -874,7 +904,34 @@ const outputKind = () => state.format === 'avi' && state.aviCodec === 'rgba' ? '
  * Resolves to 'ok', 'cancelled' or 'error'.
  */
 async function runExport(out = null) {
-  if (!logo || exporting) return 'error';
+  if (exportRun) return 'error';
+  if (updateRunning()) { toast(UPDATING_MSG, 'error'); return 'error'; }
+  exportRun = true;
+  // A batch locks the interface itself, for all its files.
+  const unlock = out ? null : lockUI();
+  try {
+    await settled();
+    return await exportLogo(out);
+  } finally {
+    exportRun = false;
+    unlock?.();
+  }
+}
+
+const UPDATING_MSG = 'Se está instalando una actualización: la app se va a cerrar. Exporta cuando vuelva a abrirse.';
+
+/** Keeps the keyboard and mouse off the controls behind an export; returns the undo. */
+function lockUI() {
+  const parts = document.querySelectorAll('.topbar, .layout'), focused = document.activeElement;
+  parts.forEach(el => { el.inert = true; });
+  return () => {
+    parts.forEach(el => { el.inert = false; });
+    focused?.focus({ preventScroll: true });
+  };
+}
+
+async function exportLogo(out) {
+  if (!logo) return 'error';
   if (!logo.children.length) { if (out) throw new Error(NO_SHAPE_MSG); toast(NO_SHAPE_MSG, 'error'); return 'error'; }
   const fmt = state.format, kind = outputKind();
   const nameFor = fallback => (out?.fileName ? out.fileName(fallback.split('.').pop()) : fallback);
@@ -1069,7 +1126,7 @@ let historyTimer = 0, autosaveTimer = 0, restoring = false;
 let openGeneration = 0;
 
 function snapshot() {
-  return source ? { settings: workSettings(state), mask: { ...source.mask }, src: { blob: source.blob, name: source.name } } : null;
+  return source ? { settings: workSettings(state), mask: { ...source.mask } } : null;
 }
 
 function flushHistory() {
@@ -1095,7 +1152,8 @@ function cameraState() {
 }
 
 function applyCamera(c) {
-  if (!c?.p || !c?.t) return;
+  const point = v => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite);
+  if (!point(c?.p) || !point(c?.t)) return;
   stage.camera.position.fromArray(c.p);
   stage.controls.target.fromArray(c.t);
   stage.controls.update();
@@ -1116,19 +1174,52 @@ async function viewportThumb() {
   return c.convertToBlob({ type: 'image/jpeg', quality: 0.8 });
 }
 
-async function autosave() {
-  if (!source || !projectId || exporting || batching) return;
-  const id = projectId;
+/** The open work as «Recientes» stores it (its image goes apart). */
+const workRecord = () => ({
+  id: projectId, name: source.name, updatedAt: Date.now(),
+  settings: workSettings(state), mask: { ...source.mask }, camera: cameraState(), imageName: source.name,
+});
+
+let saving = null;   // the last autosave, perhaps still being stored
+function autosave() { saving = storeWork(); }
+
+async function storeWork() {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = 0;
+  if (!source || !projectId || batching) return;
+  if (exporting) { autosaveTimer = setTimeout(autosave, 1500); return; }
+  // All taken before the first await: by the time it is stored, another work may be open.
+  const src = source, rec = workRecord(), thumb = viewportThumb().catch(() => null);
   try {
-    if (source.storedAs !== id) { await store.putImage(id, source.blob); source.storedAs = id; }
-    await store.putProject({
-      id, name: source.name, updatedAt: Date.now(), thumb: await viewportThumb(),
-      settings: workSettings(state), mask: { ...source.mask }, camera: cameraState(), imageName: source.name,
-    });
+    if (src.storedAs !== rec.id) { await store.putImage(rec.id, src.blob); src.storedAs = rec.id; }
+    await store.putProject({ ...rec, thumb: await thumb });
     await store.prune();
   } catch (e) {
     console.warn('autosave failed:', e);
   }
+}
+
+/** Stores what the autosave still has pending: the open work is about to be replaced (or closed). */
+async function keepWork() {
+  flushHistory();
+  if (autosaveTimer) autosave();
+  await saving;
+}
+
+/** A closing page may have no time for IndexedDB: the last state also goes to localStorage,
+ *  written at once, and openStored takes it when it is newer than the autosave. */
+const UNSAVED_KEY = 'imageto3d.unsaved';
+function keepOnClose() {
+  if (source && projectId && !batching) {
+    try { localStorage.setItem(UNSAVED_KEY, JSON.stringify(workRecord())); } catch { /* no room: the last autosave stands */ }
+  }
+  return keepWork();
+}
+function unsavedOf(meta) {
+  try {
+    const kept = JSON.parse(localStorage.getItem(UNSAVED_KEY));
+    return kept?.id === meta.id && kept.updatedAt > meta.updatedAt ? kept : null;
+  } catch { return null; }
 }
 
 /** New work: fresh project id and an empty undo history. */
@@ -1136,6 +1227,7 @@ function startProject(id = crypto.randomUUID()) {
   projectId = id;
   history.clear();
   syncUndoUI();
+  if (source.storedAs !== id) autosave();   // its image is stored at once: until then it can't be recovered
   markDirty();
 }
 
@@ -1156,7 +1248,7 @@ function applySettings(s) {
   save();
 }
 
-async function openProjectData(p, id, generation = ++openGeneration) {
+async function openProjectData(p, id, generation) {
   let decoded;
   try {
     decoded = await decodeImage(new File([p.image.blob], p.image.name, { type: p.image.blob.type }));
@@ -1164,32 +1256,41 @@ async function openProjectData(p, id, generation = ++openGeneration) {
     toast(e instanceof ImageTooLargeError ? e.message : 'No se pudo leer la imagen del proyecto.', 'error');
     return false;
   }
+  await keepWork();
   if (generation !== openGeneration) { decoded.bitmap.close(); return false; }
-  // Settings first, so the first trace already uses the project's smoothing.
+  // Settings first, so the first trace already uses the project's smoothing. Until the image is
+  // in too this is neither work: nothing is stored under the old one's id.
+  const before = { id: projectId, settings: workSettings(state) };
+  projectId = null;
   applySettings(p.settings);
   const ok = await loadSource(decoded.bitmap, {
     name: p.name, blob: p.image.blob, thumbUrl: URL.createObjectURL(p.image.blob), mask: p.mask,
   });
-  if (!ok) return false;
+  if (!ok) {
+    if (generation === openGeneration) { applySettings(before.settings); projectId = before.id; }
+    return false;
+  }
   if (id) source.storedAs = id;   // the image is already in IndexedDB under this id
-  startProject(id);
   applyCamera(p.camera);
+  startProject(id);
   return true;
 }
 
-async function openProjectFile(file) {
+async function openProjectFile(file, generation) {
   try {
     const p = await readProjectFile(file);
-    if (await openProjectData(p)) toast(`Proyecto «${p.name}» abierto`);
+    if (await openProjectData(p, undefined, generation)) toast(`Proyecto «${p.name}» abierto`);
   } catch (e) {
     toast(e.message, 'error');
   }
 }
 
-async function openStored(id, generation = ++openGeneration) {
+const openStored = (id, generation = ++openGeneration) => arriving(readStored(id, generation));
+
+async function readStored(id, generation) {
   const rec = await store.get(id);
   if (!rec || generation !== openGeneration) return false;
-  const m = rec.meta;
+  const m = unsavedOf(rec.meta) || rec.meta;
   // An autosave from before 1.2 has no vectorRev: it opens with the rules it was made with.
   return openProjectData({ name: m.name, settings: m.settings, mask: { ...m.mask, vectorRev: m.mask?.vectorRev ?? 1 }, camera: m.camera, image: { name: m.imageName, blob: rec.blob } }, id, generation);
 }
@@ -1227,8 +1328,8 @@ async function restoreEntry(entry) {
   }
 }
 
-function undo() { flushHistory(); restoreEntry(history.undo()); }
-function redo() { flushHistory(); restoreEntry(history.redo()); }
+function undo() { if (refusedByExport()) return; flushHistory(); restoreEntry(history.undo()); }
+function redo() { if (refusedByExport()) return; flushHistory(); restoreEntry(history.redo()); }
 
 function syncUndoUI() {
   $('#btn-undo').disabled = !history.canUndo;
@@ -1242,8 +1343,7 @@ async function toggleRecentMenu(open) {
   menu.hidden = !open;
   btn.setAttribute('aria-expanded', String(open));
   if (!open) return;
-  flushHistory();
-  await autosave();
+  await keepWork();
   let list = [];
   try { list = await store.list(); } catch { /* no storage: empty list */ }
   const items = list.map(p => {
@@ -1267,7 +1367,12 @@ async function toggleRecentMenu(open) {
     del.title = 'Quitar de recientes';
     del.setAttribute('aria-label', `Quitar ${p.name} de recientes`);
     del.textContent = '×';
-    del.onclick = async () => { await store.remove(p.id); if (p.id === projectId) projectId = null; row.remove(); };
+    del.onclick = async () => {
+      // The open work goes on under a new id: it comes back to the list with its next change.
+      if (p.id === projectId) { projectId = crypto.randomUUID(); clearTimeout(autosaveTimer); autosaveTimer = 0; }
+      await store.remove(p.id);
+      row.remove();
+    };
     row.append(open, del);
     return row;
   });
@@ -1276,6 +1381,11 @@ async function toggleRecentMenu(open) {
     empty.className = 'note';
     empty.textContent = 'Aún no hay proyectos. Se guardan solos mientras trabajas.';
     items.push(empty);
+  } else {
+    const limit = document.createElement('p');
+    limit.className = 'note';
+    limit.textContent = `Se conservan los ${MAX_RECENT} últimos. Usa «Guardar» para tener los demás en un archivo.`;
+    items.push(limit);
   }
   menu.replaceChildren(...items);
 }
@@ -1344,7 +1454,7 @@ const ON_CHANGE = {
   bloomRadius: () => stage.setBloom(state.bloom, state.bloomTh, state.bloomRadius),
   shineGain: () => stage.setShine(state.shine, state.shineGain),
   camAmount: () => { stage.cameraAmount = state.camAmount; if (logo && !userMovedCamera) frameCamera(); },
-  density: () => stage.setParticles(state.particles, state.density, '#ffffff'),
+  density: () => stage.setParticles(state.particles, state.density),
   seconds: () => { updateLoopNote(); updateExportEstimate(); },
   stlWidth: updatePrint, printMargin: updatePrint, printBaseThick: updatePrint, printMinWall: updatePrint,
   speed: () => { updateLoopNote(); updateExportEstimate(); if (state.animTab === 'seq') renderAnimationList(); },
@@ -1579,7 +1689,7 @@ function renderAnimationList() {
     renderKeysPanel(el, state, {
       change: keys => { state.keys = keys; useKeys(); },
       // While dragging: the preview follows, nothing is saved or redrawn yet.
-      live: keys => { state.keys = keys; if (state.mode !== 'keys') { state.mode = 'keys'; onAnimationChanged(); } },
+      live: keys => { state.keys = keys; if (state.mode !== 'keys') { state.mode = 'keys'; onAnimationChanged(); } else updateFloorForAnim(); },
       use: useKeys,
       captureCamera,
     });
@@ -1677,10 +1787,11 @@ function clipSeconds() {
   return tl ? Math.max(0.5, tl.clip) : state.seconds;
 }
 
-/** The floor drops for animations that sweep below the logo. */
+/** The floor drops for animations that sweep below the logo; with keyframes, as low as they take it. */
 function updateFloorForAnim(st = stage) {
+  if (state.mode === 'keys') { st.updateFloorHeight(false, currentTimeline().lowest(st.logoSize)); return; }
   const p = isSequence() ? sequenceParts(state) : null;
-  st.updateFloorHeight(!!(p ? (p.intro?.tall || p.loop?.tall || p.outro?.tall) : getAnimation(state.anim).tall));
+  st.updateFloorHeight(!!(p ? (p.intro?.tall || p.loop?.tall || p.outro?.tall) : getAnimation(state.anim).tall), 0);
 }
 
 /** "Duración" is a setting for single animations; a sequence's length comes from its parts. */
@@ -1933,7 +2044,7 @@ const batch = { files: [], folder: null, running: false, cancel: false };
 const FORMAT_NAMES = { mp4: 'MP4', webm: 'WebM', mov: 'MOV', avi: 'AVI', pngseq: 'secuencia PNG (ZIP)', png: 'PNG', glb: 'GLB', stl: 'STL' };
 
 function openBatch() {
-  if (exporting) return;
+  if (exportRun) return;
   const sel = $('#bt-apply'), keep = sel.value;
   sel.replaceChildren(new Option('Los ajustes actuales', 'current'));
   for (const [label, items, prefix] of [
@@ -2005,10 +2116,12 @@ function addBatchFiles(files) {
 async function runBatch() {
   const queue = batch.files.filter(f => f.state !== 'done');
   if (batch.running || !queue.length || (host.isDesktop && !batch.folder)) return;
+  if (updateRunning()) { toast(UPDATING_MSG, 'error'); return; }
   batch.running = true;
   batch.cancel = false;
-  flushHistory();
-  await autosave();
+  const unlock = lockUI();
+  await settled();
+  await keepWork();
   batching = true;
   const saved = {
     state: structuredClone(state), cam: cameraState(), projectId,
@@ -2094,6 +2207,7 @@ async function runBatch() {
   renderAnimationList();
   batching = false;
   batch.running = false;
+  unlock();
   $('#bt-status').textContent = batch.cancel ? `Cancelado: ${done} hecho${done === 1 ? '' : 's'}.` : `Terminado: ${done} hecho${done === 1 ? '' : 's'}${failed ? `, ${failed} con error` : ''}.`;
   renderBatch();
   toast(`Lote: ${done} de ${queue.length} exportado${queue.length === 1 ? '' : 's'}${failed ? `, ${failed} con error` : ''}${host.isDesktop && done ? ` en ${batch.folder}` : ''}.`);
@@ -2654,7 +2768,7 @@ function init() {
   // A click on the view starts and ends the controls without moving anything: only a real move counts.
   let dragFrom = null;
   stage.controls.addEventListener('start', () => { dragFrom = stage.camera.position.clone(); });
-  stage.controls.addEventListener('end', () => { if (dragFrom && dragFrom.distanceTo(stage.camera.position) > 1e-3) userMovedCamera = true; dragFrom = null; });
+  stage.controls.addEventListener('end', () => { if (dragFrom && dragFrom.distanceTo(stage.camera.position) > 1e-3) { userMovedCamera = true; markDirty(); } dragFrom = null; });
   stage.controls.addEventListener('change', () => { if (dragFrom && dragFrom.distanceTo(stage.camera.position) > 1e-3) userMovedCamera = true; });
   syncDurationUI();
 
@@ -2665,11 +2779,13 @@ function init() {
   // The text the generator made last ({ text, project }): while it is the open work, choosing
   // another font remakes it in place (the same project) instead of adding one per font tried.
   let lastText = null;
-  const makeText = async (inPlace = false) => {
+  const makeText = inPlace => arriving(drawText(inPlace));
+  const drawText = async (inPlace = false) => {
     const text = $('#text-input').value.trim();
     if (!text) return;
     const generation = ++openGeneration;
     const font = fontPicker.font;
+    await keepWork();
     const loaded = await loadFont(font, text);
     if (generation !== openGeneration) return;   // another font or file came in meanwhile
     if (!loaded && /[a-z0-9À-ɏ]/i.test(text)) toast(`No se pudo cargar la fuente ${font.family}: el texto sale con otra.`, 'error');
@@ -2715,11 +2831,13 @@ function init() {
   document.addEventListener('click', e => { if (!$('#recent-menu').hidden && !e.target.closest('#recent-menu')) toggleRecentMenu(false); });
   initShortcuts();
   syncUndoUI();
-  host.on('open-project', msg => openProjectFile(new File([msg.text], msg.name)));
+  host.on('open-project', msg => openFile(new File([msg.text], msg.name)));
   // Last chance to keep the latest changes when the window closes.
-  addEventListener('pagehide', () => { flushHistory(); autosave(); });
+  addEventListener('pagehide', keepOnClose);
+  // WebView2 ends the page without a pagehide: the Windows host asks, and waits for the answer.
+  host.on('closing', async () => { await keepOnClose(); host.post({ type: 'closing-ready' }); });
   $('#btn-cancel').onclick = () => { cancelExport = true; };
-  canvas.addEventListener('dblclick', frameCamera);
+  canvas.addEventListener('dblclick', () => { frameCamera(); markDirty(); });
   setTimeout(() => { $('.hint').style.opacity = 0; }, 6000);
   initDragDrop();
 
@@ -2732,8 +2850,8 @@ function init() {
 
   initUpdates({
     toast,
-    beforeInstall: async () => { flushHistory(); await autosave(); },
-    isBusy: () => exporting,
+    beforeInstall: keepWork,
+    isBusy: () => exportRun || batch.running,
   });
   restoreLastSession();
   requestAnimationFrame(tick);

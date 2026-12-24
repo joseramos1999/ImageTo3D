@@ -80,15 +80,13 @@ export function parseProject(text) {
 }
 
 /**
- * Snapshot history. An entry is { settings, mask, src: { blob, name } }; the image is
- * referenced, not copied, so undoing an image change costs nothing to keep around.
+ * Snapshot history of one work. An entry is { settings, mask }: a new image is a new work.
  */
 export class History {
   constructor(limit = 100) { this.limit = limit; this.entries = []; this.cursor = -1; }
 
   static same(a, b) {
-    return !!a && !!b && a.src.blob === b.src.blob &&
-      JSON.stringify(a.settings) === JSON.stringify(b.settings) && JSON.stringify(a.mask) === JSON.stringify(b.mask);
+    return !!a && !!b && JSON.stringify(a.settings) === JSON.stringify(b.settings) && JSON.stringify(a.mask) === JSON.stringify(b.mask);
   }
 
   /** Records the current state unless it is what the cursor already points at. */

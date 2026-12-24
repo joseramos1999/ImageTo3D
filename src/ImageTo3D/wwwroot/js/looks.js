@@ -4,13 +4,15 @@
 //   { app: 'ImageTo3D', kind: 'look', version: 1, name, set }
 // A look read from a file is untrusted: only known keys are kept, every id must exist in its
 // catalogue (else it is dropped and the default applies), numbers are clamped to the
-// controls' ranges, colours must be #rrggbb.
+// controls' ranges, colours must be #rrggbb. A project's settings are checked the same way
+// (sanitizeWork).
 import { ANIMATIONS } from './animations.js';
 import { MATERIALS, BEVEL_MATERIALS } from './materials.js';
 import { LIGHTING, FLOORS, CAMERA_MOVES, BACKGROUNDS } from './stage.js';
 import { ENVIRONMENTS } from './environments.js';
 import { KEY_PARAMS, KEY_EASES } from './keys.js';
 import { PRESET_BASE } from './presets.js';
+import { SIZES, CUSTOM_MIN, CUSTOM_MAX } from './formats.js';
 
 export const LOOK_EXT = 'i3dlook';
 const APP_ID = 'ImageTo3D', KIND = 'look', VERSION = 1;
@@ -62,8 +64,35 @@ const SPEC = {
 };
 export const LOOK_KEYS = Object.keys(SPEC);
 
+/** All of a work's settings: a look's, plus the shape, the output and the 3D print. */
+const WORK_SPEC = {
+  ...SPEC,
+  depth: [0.04, 1.6],
+  bevel: [0, 0.12],
+  smooth: [0, 6, 'int'],
+  scale: [0.4, 1.8],
+  animTab: new Set(['preset', 'seq', 'keys', 'loop', 'intro']),
+  format: new Set(['mp4', 'webm', 'mov', 'avi', 'pngseq', 'png', 'glb', 'stl']),
+  aviCodec: new Set(['mjpg', 'rgba']),
+  size: idsOf(SIZES),
+  customW: [CUSTOM_MIN, CUSTOM_MAX, 'int'],
+  customH: [CUSTOM_MIN, CUSTOM_MAX, 'int'],
+  fps: new Set(['30', '60']),
+  seconds: [2, 20],
+  motionBlur: new Set(['0', '90', '180', '360']),
+  blurSamples: new Set(['4', '8', '16']),
+  glbAnim: 'bool',
+  glbCamera: 'bool',
+  stlWidth: [20, 300],
+  printBase: new Set(['none', 'plate', 'contour']),
+  printMargin: [1, 15],
+  printBaseThick: [0.8, 6],
+  printOrient: new Set(['flat', 'stand']),
+  printMinWall: [0.4, 2],
+};
+
 const clamp = (v, [lo, hi, int]) => {
-  const n = Number(v);
+  const n = typeof v === 'string' ? parseFloat(v) : v;   // null, true or [] are not numbers
   if (!Number.isFinite(n)) return undefined;
   const c = Math.max(lo, Math.min(hi, n));
   return int ? Math.round(c) : c;
@@ -74,8 +103,7 @@ const TUNE = { roughness: [0, 1], metalness: [0, 1], clearcoat: [0, 1], emissive
 const KEY_RANGES = Object.fromEntries(KEY_PARAMS.map(p => [p.id, [p.min, p.max]]));
 const EASES = idsOf(KEY_EASES);
 
-function cleanValue(key, v) {
-  const spec = SPEC[key];
+function cleanValue(spec, v) {
   if (spec instanceof Set) return typeof v === 'string' && spec.has(v) ? v : undefined;
   if (Array.isArray(spec)) return clamp(v, spec);
   if (spec === 'bool') return typeof v === 'boolean' ? v : undefined;
@@ -114,16 +142,18 @@ function cleanValue(key, v) {
 }
 
 /** Only known keys with valid values (anything else is dropped). */
-export function sanitizeLook(set) {
+function sanitize(set, specs) {
   const out = {};
   if (!plainObject(set)) return out;
-  for (const key of LOOK_KEYS) {
+  for (const [key, spec] of Object.entries(specs)) {
     if (!(key in set)) continue;
-    const v = cleanValue(key, set[key]);
+    const v = cleanValue(spec, set[key]);
     if (v !== undefined) out[key] = v;
   }
   return out;
 }
+export const sanitizeLook = set => sanitize(set, SPEC);
+export const sanitizeWork = set => sanitize(set, WORK_SPEC);
 
 /** The current look, from the app's state. */
 export function lookFromState(state) {

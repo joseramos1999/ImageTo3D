@@ -5,6 +5,9 @@ import { host } from './host.js';
 
 const $ = sel => document.querySelector(sel);
 const SKIP_KEY = 'imageto3d.skipVersion';
+let installing = false;
+/** Whether an update is downloading or installing: the app is about to close. */
+export const updateRunning = () => installing;
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
 
 /** Release notes are Markdown from GitHub: shown as plain text lines, never as HTML. */
@@ -41,6 +44,7 @@ export function initUpdates({ toast, beforeInstall, isBusy }) {
 
   host.on('update-none', msg => {
     resetBtn();
+    setPanelBusy(false);
     if (manual) toast(`Tienes la última versión (${msg.current}).`);
     manual = false;
   });
@@ -66,11 +70,13 @@ export function initUpdates({ toast, beforeInstall, isBusy }) {
     $('#up-bar').style.width = pct + '%';
   });
   host.on('update-installing', msg => {
+    beforeInstall();   // what changed while it downloaded
     $('#up-status').textContent = `Instalando la versión ${msg.version}. ImageTo3D se cerrará y volverá a abrirse en unos segundos.`;
     $('#up-bar').style.width = '100%';
   });
 
   function setPanelBusy(busy) {
+    installing = busy;
     const panel = $('#update-panel');
     if (!panel) return;
     panel.classList.toggle('busy', busy);
