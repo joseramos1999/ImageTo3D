@@ -113,18 +113,17 @@ public partial class MainWindow : Window
         ErrorPanel.Visibility = Visibility.Collapsed;
         Web.Visibility = Visibility.Visible;
         Splash.Visibility = Visibility.Visible;
+        // From here, not from NavigationCompleted: the engine's "ready" can arrive before that one.
+        _readyTimer.Stop();
+        _readyTimer.Start();
         Web.CoreWebView2.Navigate($"https://{Host}/index.html");
     }
 
     private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
-        if (!e.IsSuccess)
-        {
+        // A page refused by NavigationStarting (a link elsewhere) ends here too: the engine is still there.
+        if (!e.IsSuccess && e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
             ShowError($"La página del motor no se pudo abrir ({e.WebErrorStatus}).");
-            return;
-        }
-        _readyTimer.Stop();
-        _readyTimer.Start();
     }
 
     private void OnProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
